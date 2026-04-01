@@ -1,31 +1,27 @@
+# MiniLang++ – TP Compilation
 
-# MiniLang++ Expert — Partie A
-
-Version améliorée :
-- sortie colorée
-- table des symboles
-- stats du compilateur
-- arbre AST textuel
-- JSON AST
-- récupération d’erreurs
-- suivi ligne/colonne
-- commentaires imbriqués
-- interpolation de chaînes
-- vérification simple des identifiants non définis
-
-## Exemples
+## Lancer le projet
 
 ```bash
-python minilangpp.py example.ml --dump-tokens --dump-ast --symbols --stats
-python minilangpp.py example.ml --dump-tree --check-undefined --color
-python minilangpp.py example.ml --json > ast.json
+python3 minilangpp.py sample.ml --dump-ast --run
 ```
 
 ## Options utiles
-- `--dump-tokens` : affiche les tokens
-- `--dump-ast` : affiche l’AST en JSON
-- `--dump-tree` : affiche l’AST en arbre lisible
-- `--symbols` : affiche la table des symboles
-- `--stats` : affiche un résumé
-- `--check-undefined` : vérifie les identifiants non définis
-- `--color` / `--no-color` : force ou désactive les couleurs
+
+- `--tokens` : affiche la liste des tokens
+- `--dump-ast` : affiche l’AST formaté
+- `--stats` : affiche les statistiques du programme
+- `--run` : exécute `main()`
+- `--no-opt` : désactive le pliage de constantes
+- `--repl` : ouvre un mode interactif
+
+## Ce que couvre la version fournie
+
+- Analyse lexicale avec positions précises
+- Analyse syntaxique par descente récursive
+- Gestion des erreurs avec codes
+- AST lisible
+- Analyse sémantique et vérification des types
+- Optimisations simples
+- Interpréteur de démonstration
+- Sortie colorée dans le terminal

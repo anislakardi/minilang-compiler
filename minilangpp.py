@@ -1,1456 +1,1934 @@
 
 #!/usr/bin/env python3
-# MiniLang++ Expert Part A
-# Lexer + Parser + AST + symbol table + panic recovery + colored CLI + useful options
-# Python 3.10+
+# -*- coding: utf-8 -*-
+"""
+MiniLang++ - TP Compilation (Partie A + B)
+- Lexer with Unicode identifiers, nested block comments, positions
+- Recursive-descent parser with precedence
+- AST
+- Symbol tables + semantic checks
+- Hindley-Milner-style local inference (practical subset)
+- Constant folding + dead-branch simplification
+- Interpreter with colored diagnostics
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
-from typing import Any, Optional, List, Dict, Tuple, Iterable
-import argparse
-import json
+import dataclasses
+from dataclasses import dataclass
+from enum import Enum, auto
 import sys
-from collections import Counter, defaultdict
+import re
+from typing import Any, Dict, List, Optional, Tuple, Union, Iterable, Callable
 
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
 
-# -----------------------------
-# Terminal colors (ANSI)
-# -----------------------------
-
-class C:
-    RESET = "\033[0m"
+class Color:
+    RED = "\033[31m"
+    YELLOW = "\033[33m"
+    GREEN = "\033[32m"
+    CYAN = "\033[36m"
+    MAGENTA = "\033[35m"
     BOLD = "\033[1m"
     DIM = "\033[2m"
-    RED = "\033[31m"
-    GREEN = "\033[32m"
-    YELLOW = "\033[33m"
-    BLUE = "\033[34m"
-    MAGENTA = "\033[35m"
-    CYAN = "\033[36m"
-    GRAY = "\033[90m"
+    RESET = "\033[0m"
 
 
-def supports_color(force: Optional[bool] = None) -> bool:
-    if force is True:
-        return True
-    if force is False:
-        return False
-    return sys.stdout.isatty() and sys.stderr.isatty()
-
-
-def color(text: str, code: str, enable: bool) -> str:
-    return f"{code}{text}{C.RESET}" if enable else text
-
-
-# -----------------------------
-# Diagnostics
-# -----------------------------
-
-@dataclass
-class Diagnostic:
-    code: str
-    message: str
-    line: int
-    column: int
+@dataclass(frozen=True)
+class Span:
     file: str
-    hint: str = ""
-
-    def format(self, source_line: str = "", enable_color: bool = False) -> str:
-        head = color(f"Erreur [{self.code}]: {self.message}", C.RED + C.BOLD, enable_color)
-        loc = color(f"  --> {self.file}:{self.line}:{self.column}", C.CYAN, enable_color)
-        out = [head, loc]
-        if source_line:
-            out.append(color("   |", C.GRAY, enable_color))
-            out.append(color(f"{self.line:>4} | {source_line.rstrip()}", C.GRAY, enable_color))
-            caret = " " * max(self.column - 1, 0) + "^"
-            out.append(color(f"   | {caret}", C.RED, enable_color))
-        if self.hint:
-            out.append(color(f"   = aide: {self.hint}", C.YELLOW, enable_color))
-        return "\n".join(out)
-
-
-class CompileError(Exception):
-    pass
-
-
-# -----------------------------
-# Tokens
-# -----------------------------
-
-@dataclass
-class Token:
-    type: str
-    lexeme: str
-    literal: Any
     line: int
-    column: int
-    file: str
+    col: int
+    end_line: int
+    end_col: int
+
+    def format(self) -> str:
+        return f"{self.file}:{self.line}:{self.col}"
+
+
+class MiniLangError(Exception):
+    def __init__(self, code: str, message: str, span: Optional[Span] = None, hint: Optional[str] = None):
+        self.code = code
+        self.message = message
+        self.span = span
+        self.hint = hint
+        super().__init__(self.__str__())
+
+    def __str__(self) -> str:
+        loc = f"\n  --> {self.span.format()}" if self.span else ""
+        hint = f"\n  = aide: {self.hint}" if self.hint else ""
+        return f"Erreur [{self.code}]: {self.message}{loc}{hint}"
+
+
+def error(msg: str, span: Optional[Span] = None, code: str = "E0000", hint: Optional[str] = None) -> MiniLangError:
+    return MiniLangError(code, msg, span, hint)
+
+
+# ---------------------------------------------------------------------------
+# Tokens / Lexer
+# ---------------------------------------------------------------------------
+
+class TokKind(Enum):
+    EOF = auto()
+    IDENT = auto()
+    INT = auto()
+    FLOAT = auto()
+    STRING = auto()
+
+    KW = auto()
+    OP = auto()
+    PUNCT = auto()
 
 
 KEYWORDS = {
-    "if": "IF",
-    "else": "ELSE",
-    "while": "WHILE",
-    "for": "FOR",
-    "return": "RETURN",
-    "break": "BREAK",
-    "continue": "CONTINUE",
-    "const": "CONST",
-    "function": "FUNCTION",
-    "struct": "STRUCT",
-    "enum": "ENUM",
-    "match": "MATCH",
-    "import": "IMPORT",
-    "as": "AS",
-    "async": "ASYNC",
-    "await": "AWAIT",
-    "yield": "YIELD",
-    "trait": "TRAIT",
-    "impl": "IMPL",
-    "where": "WHERE",
-    "true": "TRUE",
-    "false": "FALSE",
-    "null": "NULL",
-    "undefined": "UNDEFINED",
-    "int": "TYPE_INT",
-    "float": "TYPE_FLOAT",
-    "bool": "TYPE_BOOL",
-    "string": "TYPE_STRING",
-    "array": "TYPE_ARRAY",
-    "void": "TYPE_VOID",
-    "any": "TYPE_ANY",
+    "if", "else", "while", "for", "return", "break", "continue",
+    "const", "function", "struct", "enum", "match", "import",
+    "async", "await", "yield", "trait", "impl", "where", "true", "false",
+    "null", "undefined", "any", "int", "float", "bool", "string", "void",
 }
 
-MULTI_CHAR_TOKENS = [
-    ("**=", "POWER_ASSIGN"),
-    ("<<=", "LSHIFT_ASSIGN"),
-    (">>=", "RSHIFT_ASSIGN"),
-    ("+=", "PLUS_ASSIGN"),
-    ("-=", "MINUS_ASSIGN"),
-    ("*=", "STAR_ASSIGN"),
-    ("/=", "SLASH_ASSIGN"),
-    ("%=", "PERCENT_ASSIGN"),
-    ("&=", "AMP_ASSIGN"),
-    ("|=", "PIPE_ASSIGN"),
-    ("^=", "CARET_ASSIGN"),
-    ("==", "EQEQ"),
-    ("!=", "BANGEQ"),
-    ("<=", "LTE"),
-    (">=", "GTE"),
-    ("&&", "ANDAND"),
-    ("||", "OROR"),
-    ("??", "QMARKQMARK"),
-    ("|>", "PIPE_GT"),
-    ("=>", "ARROW"),
-    ("::", "COLONCOLON"),
-    ("?.", "QDOT"),
-    ("..", "DOTDOT"),
-    ("...", "DOTDOTDOT"),
-    ("**", "POWER"),
-    ("++", "PLUSPLUS"),
-    ("--", "MINUSMINUS"),
+MULTI_OPS = [
+    "==", "!=", "<=", ">=", "&&", "||", "++", "--", "**",
+    "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=",
+    "<<", ">>", "??", "|>", "=>", "::", "?.", "..", "...",
 ]
+SINGLE_OPS = set("+-*/%<>=!~&|^?:.=,;(){}[]")
 
-SINGLE = {
-    "(": "LPAREN", ")": "RPAREN",
-    "{": "LBRACE", "}": "RBRACE",
-    "[": "LBRACKET", "]": "RBRACKET",
-    ",": "COMMA", ";": "SEMICOLON", ":": "COLON",
-    "?": "QUESTION", ".": "DOT",
-    "+": "PLUS", "-": "MINUS", "*": "STAR", "/": "SLASH", "%": "PERCENT",
-    "<": "LT", ">": "GT", "=": "ASSIGN", "!": "BANG",
-    "&": "AMP", "|": "PIPE", "^": "CARET", "~": "TILDE",
-}
+@dataclass
+class Token:
+    kind: TokKind
+    value: str
+    span: Span
 
+    def is_kw(self, kw: str) -> bool:
+        return self.kind == TokKind.KW and self.value == kw
 
-# -----------------------------
-# Lexer
-# -----------------------------
+    def is_op(self, op: str) -> bool:
+        return self.kind == TokKind.OP and self.value == op
+
+    def is_punct(self, p: str) -> bool:
+        return self.kind == TokKind.PUNCT and self.value == p
+
 
 class Lexer:
-    def __init__(self, source: str, file: str = "<stdin>"):
-        self.source = source
+    def __init__(self, src: str, file: str = "<stdin>"):
+        self.src = src
         self.file = file
-        self.start = 0
-        self.current = 0
+        self.i = 0
         self.line = 1
-        self.column = 1
-        self.tokens: List[Token] = []
-        self.diagnostics: List[Diagnostic] = []
+        self.col = 1
 
-        self.mode = "default"  # default | string | interp
-        self.interp_depth = 0
-        self.string_start_line = 1
-        self.string_start_col = 1
-
-    def scan_tokens(self) -> tuple[list[Token], list[Diagnostic]]:
-        while not self.at_end():
-            self.start = self.current
-            if self.mode == "string":
-                self.scan_string_mode()
-            elif self.mode == "interp":
-                self.scan_interpolation_mode()
-            else:
-                self.scan_default_mode()
-
-        self.tokens.append(Token("EOF", "", None, self.line, self.column, self.file))
-        return self.tokens, self.diagnostics
-
-    def at_end(self) -> bool:
-        return self.current >= len(self.source)
+    def peek(self, n: int = 0) -> str:
+        j = self.i + n
+        return self.src[j] if j < len(self.src) else "\0"
 
     def advance(self) -> str:
-        ch = self.source[self.current]
-        self.current += 1
-        self.column += 1
+        ch = self.peek()
+        if ch == "\0":
+            return ch
+        self.i += 1
+        if ch == "\n":
+            self.line += 1
+            self.col = 1
+        else:
+            self.col += 1
         return ch
 
-    def peek(self) -> str:
-        return "\0" if self.at_end() else self.source[self.current]
+    def span_from(self, line: int, col: int) -> Span:
+        return Span(self.file, line, col, self.line, self.col)
 
-    def peek_next(self) -> str:
-        return "\0" if self.current + 1 >= len(self.source) else self.source[self.current + 1]
-
-    def make_token(self, type_: str, literal: Any = None, lexeme: Optional[str] = None):
-        text = self.source[self.start:self.current] if lexeme is None else lexeme
-        self.tokens.append(Token(type_, text, literal, self.line, self.column - len(text), self.file))
-
-    def error(self, code: str, message: str, hint: str = ""):
-        self.diagnostics.append(Diagnostic(code, message, self.line, self.column, self.file, hint))
-
-    def match_char(self, expected: str) -> bool:
-        if self.at_end() or self.source[self.current] != expected:
-            return False
-        self.current += 1
-        self.column += 1
-        return True
-
-    def scan_default_mode(self):
-        c = self.advance()
-
-        if c in " \r\t":
-            return
-        if c == "\n":
-            self.line += 1
-            self.column = 1
-            return
-
-        # comments
-        if c == "/":
-            if self.match_char("/"):
-                if self.match_char("/"):
-                    while self.peek() not in ("\n", "\0"):
+    def skip_ws_and_comments(self):
+        while True:
+            ch = self.peek()
+            if ch in " \t\r\n":
+                self.advance()
+                continue
+            if ch == "/" and self.peek(1) == "/":
+                # line comment or doc comment
+                while self.peek() not in ("\n", "\0"):
+                    self.advance()
+                continue
+            if ch == "/" and self.peek(1) == "*":
+                self.advance(); self.advance()
+                depth = 1
+                while depth > 0:
+                    if self.peek() == "\0":
+                        raise error("Commentaire de bloc non terminé", Span(self.file, self.line, self.col, self.line, self.col), "E0002")
+                    if self.peek() == "/" and self.peek(1) == "*":
+                        self.advance(); self.advance()
+                        depth += 1
+                    elif self.peek() == "*" and self.peek(1) == "/":
+                        self.advance(); self.advance()
+                        depth -= 1
+                    else:
                         self.advance()
-                    self.make_token("DOC_COMMENT")
-                    return
-                while self.peek() not in ("\n", "\0"):
+                continue
+            break
+
+    def ident_start(self, ch: str) -> bool:
+        return ch == "_" or ch.isalpha() or ord(ch) > 127
+
+    def ident_part(self, ch: str) -> bool:
+        return ch == "_" or ch.isalnum() or ord(ch) > 127
+
+    def next_token(self) -> Token:
+        self.skip_ws_and_comments()
+        start_line, start_col = self.line, self.col
+        ch = self.peek()
+
+        if ch == "\0":
+            return Token(TokKind.EOF, "", Span(self.file, self.line, self.col, self.line, self.col))
+
+        # strings
+        if ch == '"':
+            self.advance()
+            pieces: List[str] = []
+            while True:
+                c = self.peek()
+                if c == "\0" or c == "\n":
+                    raise error("Chaîne non terminée", Span(self.file, start_line, start_col, self.line, self.col), "E0001",
+                                "Ajoutez le guillemet fermant `\"`")
+                if c == '"':
                     self.advance()
-                self.make_token("COMMENT")
-                return
-            if self.match_char("*"):
-                self.lex_block_comment()
-                return
-
-        # string start
-        if c == '"':
-            self.mode = "string"
-            self.string_start_line = self.line
-            self.string_start_col = self.column - 1
-            return
-
-        # identifier / unicode identifier
-        if c == "_" or c.isalpha() or self.is_unicode_letter(c):
-            self.lex_identifier()
-            return
-
-        # number
-        if c.isdigit():
-            self.lex_number()
-            return
-
-        # multi-char ops
-        for op, type_ in MULTI_CHAR_TOKENS:
-            if self.source[self.current - 1 : self.current - 1 + len(op)] == op:
-                if len(op) > 1:
-                    self.current = self.current - 1 + len(op)
-                    self.column += len(op) - 1
-                self.make_token(type_)
-                return
-
-        if c in SINGLE:
-            self.make_token(SINGLE[c])
-            return
-
-        self.error("E0000", f"Caractère invalide '{c}'", "Supprimez ce caractère ou ajoutez un token adapté.")
-
-    def scan_string_mode(self):
-        buf: list[str] = []
-        while not self.at_end():
-            c = self.peek()
-            if c == '"':
-                if buf:
-                    self.tokens.append(Token("STRING_TEXT", "".join(buf), "".join(buf), self.line, self.column - len(buf), self.file))
-                    buf = []
-                self.advance()
-                self.tokens.append(Token("STRING_END", '"', None, self.line, self.column - 1, self.file))
-                self.mode = "default"
-                return
-
-            if c == "{":
-                if buf:
-                    self.tokens.append(Token("STRING_TEXT", "".join(buf), "".join(buf), self.line, self.column - len(buf), self.file))
-                    buf = []
-                self.advance()
-                self.tokens.append(Token("INTERP_START", "{", None, self.line, self.column - 1, self.file))
-                self.mode = "interp"
-                self.interp_depth = 0
-                return
-
-            if c == "\\":
-                self.advance()
-                if self.at_end():
                     break
-                esc = self.advance()
-                mapping = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "{": "{", "}": "}"}
-                buf.append(mapping.get(esc, esc))
-                continue
-
-            if c == "\n":
-                self.line += 1
-                self.column = 1
-                buf.append(self.advance())
-                continue
-
-            buf.append(self.advance())
-
-        self.diagnostics.append(
-            Diagnostic(
-                "E0001",
-                "Chaîne non terminée",
-                self.string_start_line,
-                self.string_start_col,
-                self.file,
-                'Ajoutez le guillemet fermant `"`.'
-            )
-        )
-
-    def scan_interpolation_mode(self):
-        self.start = self.current
-        c = self.advance()
-
-        if c in " \r\t":
-            return
-        if c == "\n":
-            self.line += 1
-            self.column = 1
-            return
-
-        if c == "}":
-            if self.interp_depth == 0:
-                self.tokens.append(Token("INTERP_END", "}", None, self.line, self.column - 1, self.file))
-                self.mode = "string"
-            else:
-                self.interp_depth -= 1
-                self.make_token("RBRACE", lexeme="}")
-            return
-
-        if c == "{":
-            self.interp_depth += 1
-            self.make_token("LBRACE", lexeme="{")
-            return
-
-        if c == "/":
-            if self.match_char("/"):
-                while self.peek() not in ("\n", "\0"):
+                if c == "\\":
                     self.advance()
-                self.make_token("COMMENT")
-                return
-            if self.match_char("*"):
-                self.lex_block_comment()
-                return
+                    esc = self.peek()
+                    if esc == "n":
+                        pieces.append("\n")
+                    elif esc == "t":
+                        pieces.append("\t")
+                    elif esc == "r":
+                        pieces.append("\r")
+                    elif esc == '"':
+                        pieces.append('"')
+                    elif esc == "\\":
+                        pieces.append("\\")
+                    else:
+                        pieces.append(esc)
+                    self.advance()
+                    continue
+                pieces.append(self.advance())
+            return Token(TokKind.STRING, "".join(pieces), self.span_from(start_line, start_col))
 
-        if c == '"':
-            self.mode = "string"
-            self.string_start_line = self.line
-            self.string_start_col = self.column - 1
-            return
+        # numbers
+        if ch.isdigit():
+            txt = []
+            if ch == "0" and self.peek(1) in "xX":
+                txt.append(self.advance()); txt.append(self.advance())
+                while re.match(r"[0-9a-fA-F_]", self.peek()):
+                    txt.append(self.advance())
+                val = "".join(txt)
+                return Token(TokKind.INT, val, self.span_from(start_line, start_col))
+            if ch == "0" and self.peek(1) in "bB":
+                txt.append(self.advance()); txt.append(self.advance())
+                while self.peek() in "01_":
+                    txt.append(self.advance())
+                val = "".join(txt)
+                return Token(TokKind.INT, val, self.span_from(start_line, start_col))
+            if ch == "0" and self.peek(1) in "oO":
+                txt.append(self.advance()); txt.append(self.advance())
+                while self.peek() in "01234567_":
+                    txt.append(self.advance())
+                val = "".join(txt)
+                return Token(TokKind.INT, val, self.span_from(start_line, start_col))
 
-        for op, type_ in MULTI_CHAR_TOKENS:
-            if self.source[self.current - 1 : self.current - 1 + len(op)] == op:
-                if len(op) > 1:
-                    self.current = self.current - 1 + len(op)
-                    self.column += len(op) - 1
-                self.make_token(type_)
-                return
+            seen_dot = False
+            seen_exp = False
+            while True:
+                c = self.peek()
+                if c.isdigit() or c == "_":
+                    txt.append(self.advance())
+                elif c == "." and not seen_dot and self.peek(1).isdigit():
+                    seen_dot = True
+                    txt.append(self.advance())
+                elif c in "eE" and not seen_exp:
+                    seen_exp = True
+                    txt.append(self.advance())
+                    if self.peek() in "+-":
+                        txt.append(self.advance())
+                else:
+                    break
+            val = "".join(txt)
+            if seen_dot or seen_exp:
+                return Token(TokKind.FLOAT, val, self.span_from(start_line, start_col))
+            return Token(TokKind.INT, val, self.span_from(start_line, start_col))
 
-        if c == "_" or c.isalpha() or self.is_unicode_letter(c):
-            self.lex_identifier()
-            return
+        # identifiers / keywords
+        if self.ident_start(ch):
+            txt = [self.advance()]
+            while self.ident_part(self.peek()):
+                txt.append(self.advance())
+            val = "".join(txt)
+            if val in KEYWORDS:
+                return Token(TokKind.KW, val, self.span_from(start_line, start_col))
+            return Token(TokKind.IDENT, val, self.span_from(start_line, start_col))
 
-        if c.isdigit():
-            self.lex_number()
-            return
-
-        if c in SINGLE:
-            self.make_token(SINGLE[c])
-            return
-
-        self.error("E0000", f"Caractère invalide '{c}'", "Supprimez ce caractère ou ajoutez un token adapté.")
-
-    def lex_block_comment(self):
-        depth = 1
-        while not self.at_end() and depth > 0:
-            c = self.advance()
-            if c == "\n":
-                self.line += 1
-                self.column = 1
-            elif c == "/" and self.peek() == "*":
-                self.advance()
-                depth += 1
-            elif c == "*" and self.peek() == "/":
-                self.advance()
-                depth -= 1
-        if depth > 0:
-            self.error("E0002", "Commentaire bloc non terminé", "Ajoutez la séquence fermante `*/`.")
-        else:
-            self.make_token("COMMENT")
-
-    def lex_identifier(self):
-        while self.peek() == "_" or self.peek().isalnum() or self.is_unicode_letter(self.peek()):
+        # operators / punctuation
+        for op in sorted(MULTI_OPS, key=len, reverse=True):
+            if self.src.startswith(op, self.i):
+                for _ in op:
+                    self.advance()
+                kind = TokKind.OP if op not in {"(",")","{","}","[","]",",",";"} else TokKind.PUNCT
+                return Token(kind, op, self.span_from(start_line, start_col))
+        if ch in SINGLE_OPS:
             self.advance()
-        text = self.source[self.start:self.current]
-        token_type = KEYWORDS.get(text, "IDENTIFIER")
-        self.make_token(token_type)
+            kind = TokKind.OP if ch not in "(){}[];,," else TokKind.PUNCT
+            if ch in "(){}[];,":
 
-    def lex_number(self):
-        # current already advanced on first digit
-        if self.source[self.start] == "0" and self.peek() in ("x", "X"):
-            self.advance()
-            while self.peek().isdigit() or self.peek().lower() in "abcdef" or self.peek() == "_":
-                self.advance()
-            text = self.source[self.start:self.current].replace("_", "")
-            try:
-                value = int(text, 16)
-            except ValueError:
-                self.error("E0003", "Nombre hexadécimal malformé", "Vérifiez les chiffres hexadécimaux.")
-                return
-            self.make_token("INTEGER", value)
-            return
+                kind = TokKind.PUNCT
+            return Token(kind, ch, self.span_from(start_line, start_col))
 
-        if self.source[self.start] == "0" and self.peek() in ("b", "B"):
-            self.advance()
-            while self.peek() in ("0", "1", "_"):
-                self.advance()
-            text = self.source[self.start:self.current].replace("_", "")
-            try:
-                value = int(text, 2)
-            except ValueError:
-                self.error("E0003", "Nombre binaire malformé", "Vérifiez les chiffres binaires.")
-                return
-            self.make_token("INTEGER", value)
-            return
+        raise error(f"Caractère invalide: {ch!r}", Span(self.file, start_line, start_col, self.line, self.col), "E0003")
 
-        if self.source[self.start] == "0" and self.peek() in ("o", "O"):
-            self.advance()
-            while self.peek() in "01234567_":
-                self.advance()
-            text = self.source[self.start:self.current].replace("_", "")
-            try:
-                value = int(text, 8)
-            except ValueError:
-                self.error("E0003", "Nombre octal malformé", "Vérifiez les chiffres octaux.")
-                return
-            self.make_token("INTEGER", value)
-            return
-
-        while self.peek().isdigit() or self.peek() == "_":
-            self.advance()
-
-        is_float = False
-        if self.peek() == "." and self.peek_next().isdigit():
-            is_float = True
-            self.advance()
-            while self.peek().isdigit() or self.peek() == "_":
-                self.advance()
-
-        if self.peek() in ("e", "E"):
-            is_float = True
-            self.advance()
-            if self.peek() in ("+", "-"):
-                self.advance()
-            if not self.peek().isdigit():
-                self.error("E0003", "Nombre scientifique malformé", "Ajoutez au moins un chiffre après `e`.")
-                return
-            while self.peek().isdigit() or self.peek() == "_":
-                self.advance()
-
-        text = self.source[self.start:self.current].replace("_", "")
-        try:
-            value = float(text) if is_float else int(text, 10)
-        except ValueError:
-            self.error("E0003", "Nombre malformé", "Vérifiez la syntaxe du nombre.")
-            return
-        self.make_token("FLOAT" if is_float else "INTEGER", value)
-
-    @staticmethod
-    def is_unicode_letter(ch: str) -> bool:
-        return bool(ch) and (ch.isalpha() or ch == "π")
+    def tokenize(self) -> List[Token]:
+        tokens = []
+        while True:
+            tok = self.next_token()
+            tokens.append(tok)
+            if tok.kind == TokKind.EOF:
+                break
+        return tokens
 
 
-# -----------------------------
+# ---------------------------------------------------------------------------
 # AST
-# -----------------------------
+# ---------------------------------------------------------------------------
 
 @dataclass
 class Node:
-    kind: str
-    span: Tuple[int, int, int, int] = (0, 0, 0, 0)
-
-    def to_dict(self):
-        return asdict(self)
+    span: Span
 
 @dataclass
 class Program(Node):
-    imports: List[Any] = field(default_factory=list)
-    declarations: List[Any] = field(default_factory=list)
+    decls: List["Decl"]
 
-@dataclass
-class ImportDecl(Node):
-    path: str = ""
-    alias: Optional[str] = None
+class Decl(Node):
+    pass
 
 @dataclass
 class Param(Node):
-    name: str = ""
-    type: Any = None
-    default: Any = None
+    name: str
+    typ: "TypeNode"
+    default: Optional["Expr"] = None
 
 @dataclass
-class FunctionDecl(Node):
-    name: str = ""
-    params: List[Param] = field(default_factory=list)
-    return_type: Any = None
-    body: Any = None
+class FunctionDecl(Decl):
+    name: str
+    type_params: List[str]
+    params: List[Param]
+    return_type: Optional["TypeNode"]
+    body: "Block"
 
 @dataclass
-class ConstDecl(Node):
-    name: str = ""
-    type: Any = None
-    value: Any = None
+class ConstDecl(Decl):
+    name: str
+    typ: Optional["TypeNode"]
+    value: "Expr"
     is_const: bool = True
 
 @dataclass
-class StructDecl(Node):
-    name: str = ""
-    fields: List[Param] = field(default_factory=list)
+class StructDecl(Decl):
+    name: str
+    fields: List[Param]
+
+class Stmt(Node):
+    pass
 
 @dataclass
-class Block(Node):
-    statements: List[Any] = field(default_factory=list)
+class Block(Stmt):
+    stmts: List[Stmt]
 
 @dataclass
-class VarDecl(Node):
-    name: str = ""
-    type: Any = None
-    value: Any = None
+class VarDecl(Stmt):
+    name: str
+    typ: Optional["TypeNode"]
+    value: Optional["Expr"]
     is_const: bool = False
 
 @dataclass
-class Assignment(Node):
-    target: Any = None
-    op: str = "="
-    value: Any = None
+class Assign(Stmt):
+    target: "Expr"
+    op: str
+    value: "Expr"
 
 @dataclass
-class IfStmt(Node):
-    condition: Any = None
-    then_branch: Any = None
-    else_branch: Any = None
+class IfStmt(Stmt):
+    cond: "Expr"
+    then_branch: Block
+    else_branch: Optional[Stmt]
 
 @dataclass
-class WhileStmt(Node):
-    condition: Any = None
-    body: Any = None
+class WhileStmt(Stmt):
+    cond: "Expr"
+    body: Block
 
 @dataclass
-class ForStmt(Node):
-    init: Any = None
-    condition: Any = None
-    update: Any = None
-    body: Any = None
+class ReturnStmt(Stmt):
+    value: Optional["Expr"]
 
 @dataclass
-class ReturnStmt(Node):
-    value: Any = None
-
-@dataclass
-class BreakStmt(Node):
+class BreakStmt(Stmt):
     pass
 
 @dataclass
-class ContinueStmt(Node):
+class ContinueStmt(Stmt):
     pass
 
 @dataclass
-class ExprStmt(Node):
-    expr: Any = None
+class ExprStmt(Stmt):
+    expr: "Expr"
 
-@dataclass
-class MatchCase(Node):
-    pattern: Any = None
-    body: Any = None
-
-# Expressions
-@dataclass
 class Expr(Node):
     pass
 
 @dataclass
 class Literal(Expr):
-    value: Any = None
+    value: Any
+    lit_kind: str  # int, float, bool, string, null, undefined
 
 @dataclass
-class Identifier(Expr):
-    name: str = ""
+class Var(Expr):
+    name: str
 
 @dataclass
 class Unary(Expr):
-    op: str = ""
-    right: Any = None
+    op: str
+    expr: Expr
 
 @dataclass
 class Binary(Expr):
-    left: Any = None
-    op: str = ""
-    right: Any = None
+    left: Expr
+    op: str
+    right: Expr
 
 @dataclass
 class Ternary(Expr):
-    condition: Any = None
-    then_expr: Any = None
-    else_expr: Any = None
+    cond: Expr
+    then_expr: Expr
+    else_expr: Expr
 
 @dataclass
 class Call(Expr):
-    callee: Any = None
-    args: List[Any] = field(default_factory=list)
+    callee: Expr
+    args: List[Expr]
 
 @dataclass
-class Grouping(Expr):
-    expr: Any = None
+class Index(Expr):
+    target: Expr
+    index: Expr
 
-# Types
+@dataclass
+class Member(Expr):
+    target: Expr
+    name: str
+
+@dataclass
+class Lambda(Expr):
+    params: List[Tuple[str, Optional["TypeNode"]]]
+    body: Expr
+
+@dataclass
+class ArrayLit(Expr):
+    items: List[Expr]
+
 @dataclass
 class TypeNode(Node):
     pass
 
 @dataclass
-class PrimitiveType(TypeNode):
-    name: str = ""
+class TypeName(TypeNode):
+    name: str
+    args: List[TypeNode] = dataclasses.field(default_factory=list)
+    optional: bool = False
 
 @dataclass
-class NamedType(TypeNode):
-    name: str = ""
+class FunctionTypeNode(TypeNode):
+    params: List[TypeNode]
+    ret: TypeNode
 
 @dataclass
-class ArrayType(TypeNode):
-    element_type: Any = None
-    size: Any = None
+class ArrayTypeNode(TypeNode):
+    elem: TypeNode
+    size: Optional[Expr] = None
 
-@dataclass
-class OptionalType(TypeNode):
-    inner: Any = None
-
-@dataclass
-class FunctionType(TypeNode):
-    params: List[Any] = field(default_factory=list)
-    return_type: Any = None
-
-
-# -----------------------------
+# ---------------------------------------------------------------------------
 # Parser
-# -----------------------------
+# ---------------------------------------------------------------------------
 
 class Parser:
-    START_STMTS = {"CONST", "IDENTIFIER", "IF", "WHILE", "FOR", "RETURN", "BREAK", "CONTINUE", "LBRACE", "FUNCTION"}
-    SYNC_TOKENS = {"SEMICOLON", "RBRACE", "FUNCTION", "CONST", "IF", "WHILE", "FOR", "RETURN", "BREAK", "CONTINUE", "STRUCT", "IMPORT"}
-
-    def __init__(self, tokens: List[Token], diagnostics: Optional[List[Diagnostic]] = None):
+    def __init__(self, tokens: List[Token], file: str = "<stdin>"):
         self.tokens = tokens
-        self.current = 0
-        self.diagnostics: List[Diagnostic] = diagnostics if diagnostics is not None else []
-        self.symbols: Dict[str, str] = {}
-        self.symbol_errors: List[Diagnostic] = []
+        self.i = 0
+        self.file = file
+        self.errors: List[MiniLangError] = []
+
+    def cur(self) -> Token:
+        return self.tokens[self.i]
+
+    def peek(self, n: int = 1) -> Token:
+        return self.tokens[min(self.i + n, len(self.tokens) - 1)]
+
+    def match(self, *vals: str) -> Optional[Token]:
+        tok = self.cur()
+        if tok.value in vals:
+            self.i += 1
+            return tok
+        return None
+
+    def match_kind(self, kind: TokKind, value: Optional[str] = None) -> Optional[Token]:
+        tok = self.cur()
+        if tok.kind == kind and (value is None or tok.value == value):
+            self.i += 1
+            return tok
+        return None
+
+    def expect(self, kind: TokKind, value: Optional[str] = None, msg: str = "Jeton inattendu") -> Token:
+        tok = self.cur()
+        if tok.kind == kind and (value is None or tok.value == value):
+            self.i += 1
+            return tok
+        raise error(msg, tok.span, "E0100")
+
+    def expect_op(self, op: str) -> Token:
+        tok = self.cur()
+        if tok.kind in (TokKind.OP, TokKind.PUNCT) and tok.value == op:
+            self.i += 1
+            return tok
+        raise error(f"Opérateur '{op}' attendu", tok.span, "E0101")
+
+    def synchronize(self):
+        while self.cur().kind != TokKind.EOF:
+            if self.cur().value == ";" or self.cur().value == "}":
+                self.i += 1
+                return
+            if self.cur().kind == TokKind.KW and self.cur().value in {"function", "const", "struct", "if", "while", "return"}:
+                return
+            self.i += 1
 
     def parse(self) -> Program:
-        imports: list[ImportDecl] = []
-        decls: list[Any] = []
-
-        while not self.is_at_end():
+        decls: List[Decl] = []
+        while self.cur().kind != TokKind.EOF:
             try:
-                if self.match("IMPORT"):
-                    imports.append(self.import_decl())
-                else:
-                    decl = self.top_level_decl()
-                    if decl is not None:
-                        decls.append(decl)
-            except CompileError:
+                decls.append(self.parse_decl())
+            except MiniLangError as e:
+                self.errors.append(e)
                 self.synchronize()
+        start = decls[0].span if decls else self.cur().span
+        return Program(start, decls)
 
-        program = Program(kind="Program", imports=imports, declarations=decls)
-        self.collect_top_level_symbols(program)
-        return program
+    def parse_decl(self) -> Decl:
+        tok = self.cur()
+        if tok.is_kw("function"):
+            return self.parse_function_decl()
+        if tok.is_kw("const"):
+            return self.parse_const_decl(top_level=True)
+        if tok.is_kw("struct"):
+            return self.parse_struct_decl()
+        raise error("Déclaration attendue", tok.span, "E0102")
 
-    def collect_top_level_symbols(self, program: Program):
-        for decl in program.declarations:
-            name = getattr(decl, "name", None)
-            if not name:
-                continue
-            if name in self.symbols:
-                t = self.peek()
-                self.symbol_errors.append(
-                    Diagnostic("E0100", f"Déclaration dupliquée: {name}", t.line, t.column, t.file, "Renommez l'identifiant ou supprimez la redéclaration.")
-                )
-            else:
-                self.symbols[name] = decl.kind
+    def parse_ident(self) -> Token:
+        tok = self.cur()
+        if tok.kind == TokKind.IDENT:
+            self.i += 1
+            return tok
+        raise error("Identifiant attendu", tok.span, "E0103")
 
-    def top_level_decl(self):
-        if self.match("FUNCTION"):
-            return self.function_decl()
-        if self.match("CONST"):
-            return self.const_decl(is_const=True, require_semicolon=True)
-        if self.match("STRUCT"):
-            return self.struct_decl()
-        self.error_here("E0200", "Déclaration de haut niveau attendue", "Attendu: function, const ou struct.")
-        raise CompileError()
-
-    def import_decl(self):
-        path_tok = self.consume("STRING_TEXT", "Chaîne d'import attendue")
-        self.consume("STRING_END", "Guillemet fermant attendu après le chemin d'import")
-        alias = None
-        if self.match("AS"):
-            alias = self.consume("IDENTIFIER", "Alias attendu après as").lexeme
-        self.consume("SEMICOLON", "Point-virgule attendu après import")
-        return ImportDecl(kind="ImportDecl", path=path_tok.lexeme, alias=alias)
-
-    def function_decl(self):
-        name = self.consume("IDENTIFIER", "Nom de fonction attendu").lexeme
-        self.consume("LPAREN", "(`(`) attendu après le nom de fonction")
+    def parse_function_decl(self) -> FunctionDecl:
+        kw = self.expect(TokKind.KW, "function")
+        name = self.parse_ident()
+        type_params: List[str] = []
+        if self.match_op("<"):
+            while True:
+                tp = self.parse_ident()
+                type_params.append(tp.value)
+                if self.match_op(">"):
+                    break
+                self.expect_op(",")
+        self.expect_op("(")
         params = []
-        if not self.check("RPAREN"):
+        if not self.match_op(")"):
             while True:
-                params.append(self.param())
-                if not self.match("COMMA"):
+                params.append(self.parse_param())
+                if self.match_op(")"):
                     break
-        self.consume("RPAREN", "`)` attendu après les paramètres")
+                self.expect_op(",")
         return_type = None
-        if self.match("COLON"):
+        if self.match_op(":"):
             return_type = self.parse_type()
-        body = self.block()
-        return FunctionDecl(kind="FunctionDecl", name=name, params=params, return_type=return_type, body=body)
+        body = self.parse_block()
+        return FunctionDecl(kw.span, name.value, type_params, params, return_type, body)
 
-    def struct_decl(self):
-        name = self.consume("IDENTIFIER", "Nom de struct attendu").lexeme
-        self.consume("LBRACE", "`{` attendu après le nom de struct")
-        fields = []
-        while not self.check("RBRACE") and not self.is_at_end():
-            field_name = self.consume("IDENTIFIER", "Nom de champ attendu").lexeme
-            self.consume("COLON", "`:` attendu après le nom du champ")
-            ty = self.parse_type()
-            self.consume("SEMICOLON", "Point-virgule attendu après un champ")
-            fields.append(Param(kind="Param", name=field_name, type=ty))
-        self.consume("RBRACE", "`}` attendu pour fermer la struct")
-        return StructDecl(kind="StructDecl", name=name, fields=fields)
-
-    def const_decl(self, is_const: bool, require_semicolon: bool):
-        name = self.consume("IDENTIFIER", "Nom attendu").lexeme
-        self.consume("COLON", "`:` attendu après le nom")
-        ty = self.parse_type()
-        value = None
-        if self.match("ASSIGN"):
-            value = self.expression()
-        if require_semicolon:
-            self.consume("SEMICOLON", "Point-virgule attendu")
-        return ConstDecl(kind="ConstDecl", name=name, type=ty, value=value, is_const=is_const)
-
-    def param(self):
-        name = self.consume("IDENTIFIER", "Nom de paramètre attendu").lexeme
-        self.consume("COLON", "`:` attendu après le paramètre")
-        ty = self.parse_type()
+    def parse_param(self) -> Param:
+        name = self.parse_ident()
+        self.expect_op(":")
+        typ = self.parse_type()
         default = None
-        if self.match("ASSIGN"):
-            default = self.expression()
-        return Param(kind="Param", name=name, type=ty, default=default)
+        if self.match_op("="):
+            default = self.parse_expr()
+        return Param(name.span, name.value, typ, default)
 
-    def block(self):
-        self.consume("LBRACE", "`{` attendu")
-        stmts = []
-        while not self.check("RBRACE") and not self.is_at_end():
+    def parse_const_decl(self, top_level: bool = False) -> ConstDecl:
+        kw = self.expect(TokKind.KW, "const")
+        name = self.parse_ident()
+        typ = None
+        if self.match_op(":"):
+            typ = self.parse_type()
+        self.expect_op("=")
+        value = self.parse_expr()
+        self.expect_op(";")
+        return ConstDecl(kw.span, name.value, typ, value, True)
+
+    def parse_struct_decl(self) -> StructDecl:
+        kw = self.expect(TokKind.KW, "struct")
+        name = self.parse_ident()
+        self.expect_op("{")
+        fields: List[Param] = []
+        while not self.match_op("}"):
+            field_name = self.parse_ident()
+            self.expect_op(":")
+            field_type = self.parse_type()
+            self.expect_op(";")
+            fields.append(Param(field_name.span, field_name.value, field_type))
+        return StructDecl(kw.span, name.value, fields)
+
+    def parse_block(self) -> Block:
+        lbrace = self.expect_op("{")
+        stmts: List[Stmt] = []
+        while not self.match_op("}"):
+            if self.cur().kind == TokKind.EOF:
+                raise error("Bloc non terminé", lbrace.span, "E0104", "Ajoutez l'accolade fermante `}`")
             try:
-                stmts.append(self.statement())
-            except CompileError:
+                stmts.append(self.parse_stmt())
+            except MiniLangError as e:
+                self.errors.append(e)
                 self.synchronize()
-        self.consume("RBRACE", "`}` attendu")
-        return Block(kind="Block", statements=stmts)
+        return Block(lbrace.span, stmts)
 
-    def statement(self):
-        if self.match("CONST"):
-            return self.var_decl(is_const=True)
-        if self.match("IF"):
-            return self.if_stmt()
-        if self.match("WHILE"):
-            return self.while_stmt()
-        if self.match("FOR"):
-            return self.for_stmt()
-        if self.match("RETURN"):
-            return self.return_stmt()
-        if self.match("BREAK"):
-            self.consume("SEMICOLON", "Point-virgule attendu après break")
-            return BreakStmt(kind="BreakStmt")
-        if self.match("CONTINUE"):
-            self.consume("SEMICOLON", "Point-virgule attendu après continue")
-            return ContinueStmt(kind="ContinueStmt")
-        if self.check("LBRACE"):
-            return self.block()
-        if self.check("IDENTIFIER") and self.check_next("COLON"):
-            return self.var_decl(is_const=False)
-        expr = self.expression()
-        self.consume("SEMICOLON", "Point-virgule attendu après l'expression")
-        return ExprStmt(kind="ExprStmt", expr=expr)
+    def parse_stmt(self) -> Stmt:
+        tok = self.cur()
+        if tok.is_kw("const"):
+            return self.parse_local_decl(True)
+        if tok.kind == TokKind.IDENT and self.peek().value == ":":
+            return self.parse_local_decl(False)
+        if tok.is_kw("if"):
+            return self.parse_if()
+        if tok.is_kw("while"):
+            return self.parse_while()
+        if tok.is_kw("return"):
+            return self.parse_return()
+        if tok.is_kw("break"):
+            self.i += 1
+            self.expect_op(";")
+            return BreakStmt(tok.span)
+        if tok.is_kw("continue"):
+            self.i += 1
+            self.expect_op(";")
+            return ContinueStmt(tok.span)
+        if tok.value == "{":
+            return self.parse_block()
+        # assignment or expression stmt
+        expr = self.parse_expr()
+        if self.match_op("=") or self.match_op("+=") or self.match_op("-=") or self.match_op("*=") or self.match_op("/="):
+            op_tok = self.tokens[self.i - 1]
+            value = self.parse_expr()
+            self.expect_op(";")
+            return Assign(expr.span, expr, op_tok.value, value)
+        self.expect_op(";")
+        return ExprStmt(expr.span, expr)
 
-    def for_stmt(self):
-        # Minimal "for" support:
-        # for init; condition; update { body }
-        init = None
-        cond = None
-        update = None
-        if not self.check("SEMICOLON"):
-            init = self.expression()
-        self.consume("SEMICOLON", "Point-virgule attendu après l'initialisation du for")
-        if not self.check("SEMICOLON"):
-            cond = self.expression()
-        self.consume("SEMICOLON", "Point-virgule attendu après la condition du for")
-        if not self.check("LBRACE"):
-            update = self.expression()
-        body = self.block()
-        return ForStmt(kind="ForStmt", init=init, condition=cond, update=update, body=body)
-
-    def var_decl(self, is_const: bool):
-        name = self.consume("IDENTIFIER", "Nom de variable attendu").lexeme
-        self.consume("COLON", "`:` attendu après le nom")
-        ty = self.parse_type()
+    def parse_local_decl(self, is_const: bool) -> VarDecl:
+        start = self.cur()
+        if is_const:
+            start = self.expect(TokKind.KW, "const")
+        if self.cur().kind != TokKind.IDENT:
+            raise error("Identifiant attendu dans la déclaration locale", self.cur().span, "E0105")
+        name = self.parse_ident()
+        typ = None
+        if self.match_op(":"):
+            typ = self.parse_type()
         value = None
-        if self.match("ASSIGN"):
-            value = self.expression()
-        self.consume("SEMICOLON", "Point-virgule attendu")
-        return VarDecl(kind="VarDecl", name=name, type=ty, value=value, is_const=is_const)
+        if self.match_op("="):
+            value = self.parse_expr()
+        self.expect_op(";")
+        return VarDecl(start.span, name.value, typ, value, is_const)
 
-    def if_stmt(self):
-        cond = self.expression()
-        then_branch = self.block()
+    def parse_if(self) -> IfStmt:
+        kw = self.expect(TokKind.KW, "if")
+        cond = self.parse_expr()
+        then_branch = self.parse_block()
         else_branch = None
-        if self.match("ELSE"):
-            else_branch = self.if_stmt() if self.match("IF") else self.block()
-        return IfStmt(kind="IfStmt", condition=cond, then_branch=then_branch, else_branch=else_branch)
+        if self.cur().is_kw("else"):
+            self.i += 1
+            if self.cur().is_kw("if"):
+                else_branch = self.parse_if()
+            else:
+                else_branch = self.parse_block()
+        return IfStmt(kw.span, cond, then_branch, else_branch)
 
-    def while_stmt(self):
-        cond = self.expression()
-        body = self.block()
-        return WhileStmt(kind="WhileStmt", condition=cond, body=body)
+    def parse_while(self) -> WhileStmt:
+        kw = self.expect(TokKind.KW, "while")
+        cond = self.parse_expr()
+        body = self.parse_block()
+        return WhileStmt(kw.span, cond, body)
 
-    def return_stmt(self):
-        value = None
-        if not self.check("SEMICOLON"):
-            value = self.expression()
-        self.consume("SEMICOLON", "Point-virgule attendu après return")
-        return ReturnStmt(kind="ReturnStmt", value=value)
+    def parse_return(self) -> ReturnStmt:
+        kw = self.expect(TokKind.KW, "return")
+        if self.cur().value == ";":
+            self.i += 1
+            return ReturnStmt(kw.span, None)
+        value = self.parse_expr()
+        self.expect_op(";")
+        return ReturnStmt(kw.span, value)
 
-    # ---------- types ----------
-    def parse_type(self):
-        ty = self.type_atom()
-        if self.match("QUESTION"):
-            ty = OptionalType(kind="OptionalType", inner=ty)
+    # ---- types ----
+    def parse_type(self) -> TypeNode:
+        t = self.parse_primary_type()
+        if self.match_op("?"):
+            if isinstance(t, TypeName):
+                t.optional = True
+                return t
+            return TypeName(t.span, "any", [], True)
+        return t
 
-        while self.match("LBRACKET"):
-            size = None
-            if not self.check("RBRACKET"):
-                size = self.expression()
-            self.consume("RBRACKET", "`]` attendu après le type de tableau")
-            ty = ArrayType(kind="ArrayType", element_type=ty, size=size)
-
-        if self.match("LPAREN"):
-            # function type: (T, U) => R
+    def parse_primary_type(self) -> TypeNode:
+        tok = self.cur()
+        if tok.value == "(":
+            self.i += 1
             params = []
-            if not self.check("RPAREN"):
-                params.append(self.parse_type())
-                while self.match("COMMA"):
+            if not self.match_op(")"):
+                while True:
                     params.append(self.parse_type())
-            self.consume("RPAREN", "`)` attendu")
-            self.consume("ARROW", "`=>` attendu pour un type fonction")
-            ret = self.parse_type()
-            ty = FunctionType(kind="FunctionType", params=params, return_type=ret)
-        return ty
-
-    def type_atom(self):
-        if self.match("TYPE_INT"): return PrimitiveType(kind="PrimitiveType", name="int")
-        if self.match("TYPE_FLOAT"): return PrimitiveType(kind="PrimitiveType", name="float")
-        if self.match("TYPE_BOOL"): return PrimitiveType(kind="PrimitiveType", name="bool")
-        if self.match("TYPE_STRING"): return PrimitiveType(kind="PrimitiveType", name="string")
-        if self.match("TYPE_VOID"): return PrimitiveType(kind="PrimitiveType", name="void")
-        if self.match("TYPE_ANY"): return PrimitiveType(kind="PrimitiveType", name="any")
-        if self.match("IDENTIFIER"):
-            return NamedType(kind="NamedType", name=self.previous().lexeme)
-        if self.match("LBRACKET"):
-            inner = self.parse_type()
-            self.consume("RBRACKET", "`]` attendu")
-            return ArrayType(kind="ArrayType", element_type=inner)
-        self.error_here("E0300", "Type attendu", "Exemples: int, float, bool, string, [int]")
-        raise CompileError()
-
-    # ---------- expressions ----------
-    def expression(self):
-        return self.pipe_expr()
-
-    def pipe_expr(self):
-        expr = self.null_coal_expr()
-        while self.match("PIPE_GT"):
-            right = self.pipe_expr()
-            expr = Binary(kind="Binary", left=expr, op="|>", right=right)
-        return expr
-
-    def null_coal_expr(self):
-        expr = self.ternary_expr()
-        if self.match("QMARKQMARK"):
-            right = self.null_coal_expr()
-            expr = Binary(kind="Binary", left=expr, op="??", right=right)
-        return expr
-
-    def ternary_expr(self):
-        expr = self.or_expr()
-        if self.match("QUESTION"):
-            then_expr = self.expression()
-            self.consume("COLON", "`:` attendu dans l'opérateur ternaire")
-            else_expr = self.expression()
-            expr = Ternary(kind="Ternary", condition=expr, then_expr=then_expr, else_expr=else_expr)
-        return expr
-
-    def or_expr(self):
-        expr = self.and_expr()
-        while self.match("OROR"):
-            right = self.and_expr()
-            expr = Binary(kind="Binary", left=expr, op="||", right=right)
-        return expr
-
-    def and_expr(self):
-        expr = self.eq_expr()
-        while self.match("ANDAND"):
-            right = self.eq_expr()
-            expr = Binary(kind="Binary", left=expr, op="&&", right=right)
-        return expr
-
-    def eq_expr(self):
-        expr = self.rel_expr()
-        while self.match("EQEQ") or self.match("BANGEQ"):
-            op = self.previous().lexeme
-            right = self.rel_expr()
-            expr = Binary(kind="Binary", left=expr, op=op, right=right)
-        return expr
-
-    def rel_expr(self):
-        expr = self.add_expr()
-        while self.match("LT") or self.match("GT") or self.match("LTE") or self.match("GTE"):
-            op = self.previous().lexeme
-            right = self.add_expr()
-            expr = Binary(kind="Binary", left=expr, op=op, right=right)
-        return expr
-
-    def add_expr(self):
-        expr = self.mul_expr()
-        while self.match("PLUS") or self.match("MINUS"):
-            op = self.previous().lexeme
-            right = self.mul_expr()
-            expr = Binary(kind="Binary", left=expr, op=op, right=right)
-        return expr
-
-    def mul_expr(self):
-        expr = self.power_expr()
-        while self.match("STAR") or self.match("SLASH") or self.match("PERCENT"):
-            op = self.previous().lexeme
-            right = self.power_expr()
-            expr = Binary(kind="Binary", left=expr, op=op, right=right)
-        return expr
-
-    def power_expr(self):
-        expr = self.unary_expr()
-        if self.match("POWER"):
-            right = self.power_expr()
-            expr = Binary(kind="Binary", left=expr, op="**", right=right)
-        return expr
-
-    def unary_expr(self):
-        if self.match("PLUS") or self.match("MINUS") or self.match("BANG") or self.match("PLUSPLUS") or self.match("MINUSMINUS"):
-            op = self.previous().lexeme
-            right = self.unary_expr()
-            return Unary(kind="Unary", op=op, right=right)
-        return self.postfix_expr()
-
-    def postfix_expr(self):
-        expr = self.primary()
-        while True:
-            if self.match("LPAREN"):
-                args = []
-                if not self.check("RPAREN"):
-                    args.append(self.expression())
-                    while self.match("COMMA"):
-                        args.append(self.expression())
-                self.consume("RPAREN", "`)` attendu après les arguments")
-                expr = Call(kind="Call", callee=expr, args=args)
-                continue
-            break
-        return expr
-
-    def primary(self):
-        if self.match("INTEGER"):
-            return Literal(kind="Literal", value=self.previous().literal)
-        if self.match("FLOAT"):
-            return Literal(kind="Literal", value=self.previous().literal)
-        if self.match("TRUE"):
-            return Literal(kind="Literal", value=True)
-        if self.match("FALSE"):
-            return Literal(kind="Literal", value=False)
-        if self.match("NULL"):
-            return Literal(kind="Literal", value=None)
-        if self.match("UNDEFINED"):
-            return Literal(kind="Literal", value="undefined")
-        if self.match("IDENTIFIER"):
-            return Identifier(kind="Identifier", name=self.previous().lexeme)
-        if self.match("LPAREN"):
-            expr = self.expression()
-            self.consume("RPAREN", "`)` attendu")
-            return Grouping(kind="Grouping", expr=expr)
-        if self.match("STRING_TEXT"):
-            parts = [self.previous().lexeme]
-            while True:
-                if self.match("INTERP_START"):
-                    inner = self.expression()
-                    self.consume("INTERP_END", "}` attendu pour fermer l'interpolation")
-                    parts.append({"expr": inner})
-                    if self.match("STRING_TEXT"):
-                        parts.append(self.previous().lexeme)
-                        continue
-                    if self.check("STRING_END"):
+                    if self.match_op(")"):
                         break
-                elif self.match("STRING_END"):
-                    break
-                else:
-                    break
-            return Literal(kind="Literal", value=parts)
-        self.error_here("E0400", "Expression attendue", "Vérifiez la syntaxe de l'expression.")
-        raise CompileError()
+                    self.expect_op(",")
+            if self.match_op("=>"):
+                ret = self.parse_type()
+                return FunctionTypeNode(tok.span, params, ret)
+            if len(params) != 1:
+                raise error("Type tuple non supporté ici", tok.span, "E0110")
+            return params[0]
+        if tok.value == "[":
+            self.i += 1
+            elem = self.parse_type()
+            self.expect_op("]")
+            return ArrayTypeNode(tok.span, elem, None)
+        if tok.kind in {TokKind.IDENT, TokKind.KW}:
+            self.i += 1
+            name = tok.value
+            args = []
+            if self.match_op("<"):
+                while True:
+                    args.append(self.parse_type())
+                    if self.match_op(">"):
+                        break
+                    self.expect_op(",")
+            return TypeName(tok.span, name, args, False)
+        raise error("Type attendu", tok.span, "E0111")
 
-    # ---------- helpers ----------
-    def synchronize(self):
-        self.advance()
-        while not self.is_at_end():
-            if self.previous().type == "SEMICOLON":
-                return
-            if self.peek().type in self.SYNC_TOKENS:
-                return
-            self.advance()
+    # ---- expressions ----
+    def parse_expr(self) -> Expr:
+        return self.parse_pipe()
 
-    def error_here(self, code: str, message: str, hint: str = ""):
-        t = self.peek()
-        self.diagnostics.append(Diagnostic(code, message, t.line, t.column, t.file, hint))
-        raise CompileError()
+    def parse_pipe(self) -> Expr:
+        expr = self.parse_null_coal()
+        while self.match_op("|>"):
+            rhs = self.parse_pipe()
+            expr = Binary(expr.span, expr, "|>", rhs)
+        return expr
 
-    def consume(self, type_: str, message: str):
-        if self.check(type_):
-            return self.advance()
-        self.error_here("E0004", message)
-        raise CompileError()
+    def parse_null_coal(self) -> Expr:
+        expr = self.parse_ternary()
+        if self.match_op("??"):
+            rhs = self.parse_null_coal()
+            expr = Binary(expr.span, expr, "??", rhs)
+        return expr
 
-    def match(self, type_: str) -> bool:
-        if self.check(type_):
-            self.advance()
+    def parse_ternary(self) -> Expr:
+        expr = self.parse_or()
+        if self.match_op("?"):
+            then_e = self.parse_expr()
+            self.expect_op(":")
+            else_e = self.parse_expr()
+            return Ternary(expr.span, expr, then_e, else_e)
+        return expr
+
+    def parse_or(self) -> Expr:
+        expr = self.parse_and()
+        while self.match_op("||"):
+            op = self.tokens[self.i - 1]
+            rhs = self.parse_and()
+            expr = Binary(op.span, expr, "||", rhs)
+        return expr
+
+    def parse_and(self) -> Expr:
+        expr = self.parse_eq()
+        while self.match_op("&&"):
+            op = self.tokens[self.i - 1]
+            rhs = self.parse_eq()
+            expr = Binary(op.span, expr, "&&", rhs)
+        return expr
+
+    def parse_eq(self) -> Expr:
+        expr = self.parse_rel()
+        while self.cur().value in {"==", "!="}:
+            op = self.cur(); self.i += 1
+            rhs = self.parse_rel()
+            expr = Binary(op.span, expr, op.value, rhs)
+        return expr
+
+    def parse_rel(self) -> Expr:
+        expr = self.parse_add()
+        while self.cur().value in {"<", ">", "<=", ">="}:
+            op = self.cur(); self.i += 1
+            rhs = self.parse_add()
+            expr = Binary(op.span, expr, op.value, rhs)
+        return expr
+
+    def parse_add(self) -> Expr:
+        expr = self.parse_mul()
+        while self.cur().value in {"+", "-"}:
+            op = self.cur(); self.i += 1
+            rhs = self.parse_mul()
+            expr = Binary(op.span, expr, op.value, rhs)
+        return expr
+
+    def parse_mul(self) -> Expr:
+        expr = self.parse_pow()
+        while self.cur().value in {"*", "/", "%"}:
+            op = self.cur(); self.i += 1
+            rhs = self.parse_pow()
+            expr = Binary(op.span, expr, op.value, rhs)
+        return expr
+
+    def parse_pow(self) -> Expr:
+        expr = self.parse_unary()
+        if self.match_op("**"):
+            op = self.tokens[self.i - 1]
+            rhs = self.parse_pow()
+            expr = Binary(op.span, expr, "**", rhs)
+        return expr
+
+    def parse_unary(self) -> Expr:
+        if self.cur().value in {"+", "-", "!", "++", "--"}:
+            op = self.cur(); self.i += 1
+            rhs = self.parse_unary()
+            return Unary(op.span, op.value, rhs)
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> Expr:
+        expr = self.parse_primary()
+        while True:
+            if self.match_op("("):
+                args = []
+                if not self.match_op(")"):
+                    while True:
+                        args.append(self.parse_expr())
+                        if self.match_op(")"):
+                            break
+                        self.expect_op(",")
+                expr = Call(expr.span, expr, args)
+            elif self.match_op("["):
+                idx = self.parse_expr()
+                self.expect_op("]")
+                expr = Index(expr.span, expr, idx)
+            elif self.match_op("."):
+                name = self.parse_ident()
+                expr = Member(expr.span, expr, name.value)
+            else:
+                break
+        return expr
+
+    def parse_primary(self) -> Expr:
+        tok = self.cur()
+        if tok.kind == TokKind.INT:
+            self.i += 1
+            val = int(tok.value.replace("_", ""), 0)
+            return Literal(tok.span, val, "int")
+        if tok.kind == TokKind.FLOAT:
+            self.i += 1
+            val = float(tok.value.replace("_", ""))
+            return Literal(tok.span, val, "float")
+        if tok.kind == TokKind.STRING:
+            self.i += 1
+            return Literal(tok.span, tok.value, "string")
+        if tok.is_kw("true") or tok.is_kw("false"):
+            self.i += 1
+            return Literal(tok.span, tok.value == "true", "bool")
+        if tok.is_kw("null"):
+            self.i += 1
+            return Literal(tok.span, None, "null")
+        if tok.is_kw("undefined"):
+            self.i += 1
+            return Literal(tok.span, None, "undefined")
+        if tok.kind == TokKind.IDENT:
+            # lambda lookahead: x => expr or (x: T, y: U) => expr
+            if self.peek().value == "=>":
+                name = self.parse_ident()
+                self.expect_op("=>")
+                body = self.parse_expr()
+                return Lambda(name.span, [(name.value, None)], body)
+            self.i += 1
+            return Var(tok.span, tok.value)
+        if tok.value == "(":
+            # lambda with params or grouped expr
+            start = tok.span
+            self.i += 1
+            if self.match_op(")"):
+                if self.match_op("=>"):
+                    body = self.parse_expr()
+                    return Lambda(start, [], body)
+                raise error("Expression vide", start, "E0112")
+            # try lambda form: (a: int, b: int) => expr
+            save = self.i
+            params: List[Tuple[str, Optional[TypeNode]]] = []
+            ok_lambda = True
+            try:
+                while True:
+                    if self.cur().kind != TokKind.IDENT:
+                        ok_lambda = False
+                        break
+                    name = self.parse_ident().value
+                    typ = None
+                    if self.match_op(":"):
+                        typ = self.parse_type()
+                    params.append((name, typ))
+                    if self.match_op(")"):
+                        break
+                    self.expect_op(",")
+                if ok_lambda and self.match_op("=>"):
+                    body = self.parse_expr()
+                    return Lambda(start, params, body)
+            except MiniLangError:
+                ok_lambda = False
+            # revert grouped expr
+            self.i = save
+            expr = self.parse_expr()
+            self.expect_op(")")
+            return expr
+        if tok.value == "[":
+            start = tok.span
+            self.i += 1
+            items = []
+            if not self.match_op("]"):
+                while True:
+                    items.append(self.parse_expr())
+                    if self.match_op("]"):
+                        break
+                    self.expect_op(",")
+            return ArrayLit(start, items)
+        raise error("Expression attendue", tok.span, "E0113")
+
+    def match_op(self, op: str) -> bool:
+        tok = self.cur()
+        if tok.value == op:
+            self.i += 1
             return True
         return False
 
-    def check(self, type_: str) -> bool:
-        if self.is_at_end():
-            return False
-        return self.peek().type == type_
 
-    def check_next(self, type_: str) -> bool:
-        if self.current + 1 >= len(self.tokens):
-            return False
-        return self.tokens[self.current + 1].type == type_
+# ---------------------------------------------------------------------------
+# Types and unification
+# ---------------------------------------------------------------------------
 
-    def advance(self):
-        if not self.is_at_end():
-            self.current += 1
-        return self.previous()
+class Type:
+    pass
 
-    def is_at_end(self):
-        return self.peek().type == "EOF"
+@dataclass
+class TPrim(Type):
+    name: str  # int float bool string void any null undefined
 
-    def peek(self):
-        return self.tokens[self.current]
+@dataclass
+class TArray(Type):
+    elem: Type
 
-    def previous(self):
-        return self.tokens[self.current - 1]
+@dataclass
+class TFunc(Type):
+    params: List[Type]
+    ret: Type
 
+@dataclass
+class TStruct(Type):
+    name: str
+    fields: Dict[str, Type]
 
-# -----------------------------
-# Semantic checks
-# -----------------------------
+@dataclass
+class TOpt(Type):
+    inner: Type
 
-class ScopeChecker:
+@dataclass
+class TVar(Type):
+    id: int
+    instance: Optional[Type] = None
+
+    def __repr__(self):
+        return f"t{self.id}"
+
+def prune(t: Type) -> Type:
+    if isinstance(t, TVar) and t.instance is not None:
+        t.instance = prune(t.instance)
+        return t.instance
+    return t
+
+def occurs_in(v: TVar, t: Type) -> bool:
+    t = prune(t)
+    if t is v:
+        return True
+    if isinstance(t, TArray):
+        return occurs_in(v, t.elem)
+    if isinstance(t, TFunc):
+        return any(occurs_in(v, p) for p in t.params) or occurs_in(v, t.ret)
+    if isinstance(t, TOpt):
+        return occurs_in(v, t.inner)
+    if isinstance(t, TStruct):
+        return any(occurs_in(v, x) for x in t.fields.values())
+    return False
+
+class Infer:
     def __init__(self):
-        self.errors: list[Diagnostic] = []
-        self.scope_stack: list[set[str]] = [set()]
+        self.counter = 0
+        self.env: List[Dict[str, Type]] = []
+        self.structs: Dict[str, Dict[str, Type]] = {}
+        self.funcs: Dict[str, Type] = {}
+        self.errors: List[MiniLangError] = []
+        self.current_return: Optional[Type] = None
+
+    def fresh(self) -> TVar:
+        self.counter += 1
+        return TVar(self.counter)
 
     def push(self):
-        self.scope_stack.append(set())
+        self.env.append({})
 
     def pop(self):
-        if len(self.scope_stack) > 1:
-            self.scope_stack.pop()
+        self.env.pop()
 
-    def define(self, name: str):
-        self.scope_stack[-1].add(name)
+    def define(self, name: str, typ: Type, span: Span):
+        if not self.env:
+            self.env.append({})
+        if name in self.env[-1]:
+            raise error(f"Déclaration dupliquée: {name}", span, "E0201")
+        self.env[-1][name] = typ
 
-    def is_defined(self, name: str) -> bool:
-        return any(name in scope for scope in reversed(self.scope_stack))
+    def lookup(self, name: str, span: Span) -> Type:
+        for scope in reversed(self.env):
+            if name in scope:
+                return scope[name]
+        if name in self.funcs:
+            return self.funcs[name]
+        raise error(f"Identifiant non défini: {name}", span, "E0202")
 
-    def visit(self, node: Any, file: str = "<stdin>"):
-        if node is None:
+    def unify(self, a: Type, b: Type, span: Optional[Span] = None):
+        a = prune(a)
+        b = prune(b)
+        if isinstance(a, TVar):
+            if a is b:
+                return
+            if occurs_in(a, b):
+                raise error("Type récursif infini", span, "E0203")
+            a.instance = b
             return
-        method = getattr(self, f"visit_{type(node).__name__}", self.generic_visit)
-        method(node, file)
-
-    def generic_visit(self, node: Any, file: str):
-        if isinstance(node, list):
-            for item in node:
-                self.visit(item, file)
+        if isinstance(b, TVar):
+            return self.unify(b, a, span)
+        if isinstance(a, TPrim) and isinstance(b, TPrim):
+            if a.name == "any" or b.name == "any":
+                return
+            if a.name != b.name:
+                raise error(f"Incompatibilité de types: {a.name} vs {b.name}", span, "E0204")
             return
-        if hasattr(node, "__dict__"):
-            for value in node.__dict__.values():
-                if isinstance(value, (list, tuple)):
-                    for item in value:
-                        self.visit(item, file)
+        if isinstance(a, TArray) and isinstance(b, TArray):
+            return self.unify(a.elem, b.elem, span)
+        if isinstance(a, TOpt) and isinstance(b, TOpt):
+            return self.unify(a.inner, b.inner, span)
+        if isinstance(a, TFunc) and isinstance(b, TFunc):
+            if len(a.params) != len(b.params):
+                raise error("Arity de fonction incompatible", span, "E0205")
+            for x, y in zip(a.params, b.params):
+                self.unify(x, y, span)
+            self.unify(a.ret, b.ret, span)
+            return
+        if isinstance(a, TStruct) and isinstance(b, TStruct):
+            # structural compatibility
+            for k, ta in a.fields.items():
+                if k not in b.fields:
+                    raise error(f"Champ manquant: {k}", span, "E0206")
+                self.unify(ta, b.fields[k], span)
+            for k, tb in b.fields.items():
+                if k not in a.fields:
+                    raise error(f"Champ manquant: {k}", span, "E0206")
+                self.unify(a.fields[k], tb, span)
+            return
+        if isinstance(a, TPrim) and a.name == "null" and isinstance(b, TOpt):
+            return
+        if isinstance(b, TPrim) and b.name == "null" and isinstance(a, TOpt):
+            return
+        raise error(f"Types incompatibles: {show_type(a)} et {show_type(b)}", span, "E0204")
+
+    def from_type_node(self, n: TypeNode) -> Type:
+        if isinstance(n, TypeName):
+            name = n.name
+            if n.optional:
+                return TOpt(self.from_type_node(TypeName(n.span, n.name, n.args, False)))
+            if name == "any":
+                return TPrim("any")
+            if name in {"int", "float", "bool", "string", "void", "null", "undefined"}:
+                return TPrim(name)
+            if name in self.structs:
+                return TStruct(name, self.structs[name])
+            # generic param / unknown type => fresh var
+            return self.fresh()
+        if isinstance(n, ArrayTypeNode):
+            return TArray(self.from_type_node(n.elem))
+        if isinstance(n, FunctionTypeNode):
+            return TFunc([self.from_type_node(p) for p in n.params], self.from_type_node(n.ret))
+        raise error("Type invalide", n.span, "E0207")
+
+    def infer_expr(self, e: Expr) -> Type:
+        if isinstance(e, Literal):
+            if e.lit_kind == "int":
+                return TPrim("int")
+            if e.lit_kind == "float":
+                return TPrim("float")
+            if e.lit_kind == "bool":
+                return TPrim("bool")
+            if e.lit_kind == "string":
+                return TPrim("string")
+            if e.lit_kind == "null":
+                return TOpt(self.fresh())
+            if e.lit_kind == "undefined":
+                return TPrim("undefined")
+        if isinstance(e, Var):
+            return self.lookup(e.name, e.span)
+        if isinstance(e, ArrayLit):
+            tv = self.fresh()
+            for item in e.items:
+                self.unify(tv, self.infer_expr(item), item.span)
+            return TArray(tv)
+        if isinstance(e, Unary):
+            t = self.infer_expr(e.expr)
+            if e.op in {"+", "-"}:
+                self.unify(t, TPrim("int"), e.span) if False else None
+                # accept int or float
+                if isinstance(prune(t), TPrim) and prune(t).name in {"int", "float"}:
+                    return prune(t)
+                # force numeric
+                tv = TPrim("float") if e.op == "-" and self.is_floatish(t) else TPrim("int")
+                self.unify(t, tv, e.span)
+                return tv
+            if e.op == "!":
+                self.unify(t, TPrim("bool"), e.span)
+                return TPrim("bool")
+            if e.op in {"++", "--"}:
+                self.unify(t, TPrim("int"), e.span)
+                return TPrim("int")
+        if isinstance(e, Binary):
+            if e.op == "|>":
+                lhs = self.infer_expr(e.left)
+                rhs = self.infer_expr(e.right)
+                # rhs can be function taking lhs
+                if isinstance(prune(rhs), TFunc) and len(prune(rhs).params) >= 1:
+                    self.unify(prune(rhs).params[0], lhs, e.span)
+                    return prune(rhs).ret
+                return rhs
+            if e.op == "??":
+                l = self.infer_expr(e.left)
+                r = self.infer_expr(e.right)
+                if isinstance(prune(l), TOpt):
+                    self.unify(prune(l).inner, r, e.span)
+                    return r
+                return l
+            if e.op in {"+", "-", "*", "/", "%", "**"}:
+                lt = self.infer_expr(e.left)
+                rt = self.infer_expr(e.right)
+                if e.op == "+" and (isinstance(prune(lt), TPrim) and prune(lt).name == "string" or isinstance(prune(rt), TPrim) and prune(rt).name == "string"):
+                    self.unify(lt, TPrim("string"), e.span) if isinstance(prune(lt), TPrim) and prune(lt).name == "string" else None
+                    self.unify(rt, TPrim("string"), e.span) if isinstance(prune(rt), TPrim) and prune(rt).name == "string" else None
+                    return TPrim("string")
+                self.unify(lt, rt, e.span)
+                if e.op == "/":
+                    return TPrim("float") if self.is_floatish(lt) or self.is_floatish(rt) else TPrim("int")
+                if e.op == "**":
+                    return TPrim("float") if self.is_floatish(lt) or self.is_floatish(rt) else TPrim("int")
+                return prune(lt)
+            if e.op in {"<", ">", "<=", ">=", "==", "!=", "&&", "||"}:
+                lt = self.infer_expr(e.left)
+                rt = self.infer_expr(e.right)
+                if e.op in {"&&", "||"}:
+                    self.unify(lt, TPrim("bool"), e.span)
+                    self.unify(rt, TPrim("bool"), e.span)
                 else:
-                    self.visit(value, file)
+                    self.unify(lt, rt, e.span)
+                return TPrim("bool")
+        if isinstance(e, Ternary):
+            ct = self.infer_expr(e.cond)
+            self.unify(ct, TPrim("bool"), e.span)
+            tt = self.infer_expr(e.then_expr)
+            et = self.infer_expr(e.else_expr)
+            self.unify(tt, et, e.span)
+            return tt
+        if isinstance(e, Call):
+            callee = self.infer_expr(e.callee)
+            arg_types = [self.infer_expr(a) for a in e.args]
+            if isinstance(prune(callee), TFunc):
+                f = prune(callee)
+                if len(f.params) != len(arg_types):
+                    raise error("Nombre d'arguments incorrect", e.span, "E0208")
+                for p, a in zip(f.params, arg_types):
+                    self.unify(p, a, e.span)
+                return f.ret
+            # implicit call of lambda typed as variable
+            ret = self.fresh()
+            self.unify(callee, TFunc(arg_types, ret), e.span)
+            return ret
+        if isinstance(e, Index):
+            tgt = self.infer_expr(e.target)
+            idx = self.infer_expr(e.index)
+            self.unify(idx, TPrim("int"), e.span)
+            tv = self.fresh()
+            self.unify(tgt, TArray(tv), e.span)
+            return tv
+        if isinstance(e, Member):
+            tgt = self.infer_expr(e.target)
+            tgt = prune(tgt)
+            if isinstance(tgt, TStruct):
+                if e.name not in tgt.fields:
+                    raise error(f"Champ inconnu: {e.name}", e.span, "E0209")
+                return tgt.fields[e.name]
+            raise error("Accès membre invalide", e.span, "E0209")
+        if isinstance(e, Lambda):
+            self.push()
+            params_t = []
+            for n, tn in e.params:
+                t = self.from_type_node(tn) if tn else self.fresh()
+                params_t.append(t)
+                self.define(n, t, e.span)
+            body_t = self.infer_expr(e.body)
+            self.pop()
+            return TFunc(params_t, body_t)
+        raise error(f"Expression non supportée: {type(e).__name__}", e.span, "E0210")
 
-    def visit_Program(self, node: Program, file: str):
-        for imp in node.imports:
-            if imp.alias:
-                self.define(imp.alias)
-        for d in node.declarations:
-            if getattr(d, "name", None):
-                self.define(d.name)
-        for d in node.declarations:
-            self.visit(d, file)
+    def is_floatish(self, t: Type) -> bool:
+        t = prune(t)
+        return isinstance(t, TPrim) and t.name == "float"
 
-    def visit_FunctionDecl(self, node: FunctionDecl, file: str):
-        self.push()
-        for p in node.params:
-            self.define(p.name)
-        self.visit(node.body, file)
-        self.pop()
-
-    def visit_Block(self, node: Block, file: str):
-        self.push()
-        for s in node.statements:
-            self.visit(s, file)
-        self.pop()
-
-    def visit_VarDecl(self, node: VarDecl, file: str):
-        if self.is_defined(node.name):
-            # if it's in current scope only, it's a duplicate; otherwise shadowing is allowed but can be warned
-            if node.name in self.scope_stack[-1]:
-                self.errors.append(Diagnostic("E0100", f"Déclaration dupliquée: {node.name}", 1, 1, file, "Renommez la variable."))
-        self.define(node.name)
-        self.visit(node.value, file)
-
-    def visit_ConstDecl(self, node: ConstDecl, file: str):
-        self.visit(node.value, file)
-
-    def visit_Assignment(self, node: Assignment, file: str):
-        self.visit(node.target, file)
-        self.visit(node.value, file)
-
-    def visit_IfStmt(self, node: IfStmt, file: str):
-        self.visit(node.condition, file)
-        self.visit(node.then_branch, file)
-        self.visit(node.else_branch, file)
-
-    def visit_WhileStmt(self, node: WhileStmt, file: str):
-        self.visit(node.condition, file)
-        self.visit(node.body, file)
-
-    def visit_ForStmt(self, node: ForStmt, file: str):
-        self.visit(node.init, file)
-        self.visit(node.condition, file)
-        self.visit(node.update, file)
-        self.visit(node.body, file)
-
-    def visit_ReturnStmt(self, node: ReturnStmt, file: str):
-        self.visit(node.value, file)
-
-    def visit_ExprStmt(self, node: ExprStmt, file: str):
-        self.visit(node.expr, file)
-
-    def visit_Binary(self, node: Binary, file: str):
-        self.visit(node.left, file)
-        self.visit(node.right, file)
-
-    def visit_Unary(self, node: Unary, file: str):
-        self.visit(node.right, file)
-
-    def visit_Call(self, node: Call, file: str):
-        self.visit(node.callee, file)
-        for a in node.args:
-            self.visit(a, file)
-
-    def visit_Grouping(self, node: Grouping, file: str):
-        self.visit(node.expr, file)
-
-    def visit_Ternary(self, node: Ternary, file: str):
-        self.visit(node.condition, file)
-        self.visit(node.then_expr, file)
-        self.visit(node.else_expr, file)
-
-    def visit_Identifier(self, node: Identifier, file: str):
-        if not self.is_defined(node.name):
-            self.errors.append(Diagnostic("E0101", f"Identifiant non défini: {node.name}", 1, 1, file, "Déclarez-le avant usage."))
-
-    def visit_Literal(self, node: Literal, file: str):
-        # string interpolation containers may include dicts
-        if isinstance(node.value, list):
-            for part in node.value:
-                if isinstance(part, dict) and "expr" in part:
-                    self.visit(part["expr"], file)
-
-
-# -----------------------------
-# Formatting / serialization
-# -----------------------------
-
-def ast_to_json(node: Any) -> str:
-    def convert(obj):
-        if hasattr(obj, "to_dict"):
-            d = obj.to_dict()
-            for k, v in list(d.items()):
-                d[k] = convert(v)
-            return d
-        if isinstance(obj, list):
-            return [convert(x) for x in obj]
-        if isinstance(obj, tuple):
-            return list(obj)
-        if isinstance(obj, dict):
-            return {k: convert(v) for k, v in obj.items()}
-        return obj
-    return json.dumps(convert(node), ensure_ascii=False, indent=2)
-
-
-def token_table(tokens: List[Token], enable_color: bool = False) -> str:
-    lines = []
-    title = color("TOKENS", C.BOLD + C.BLUE, enable_color)
-    lines.append(title)
-    width = max(len(t.type) for t in tokens) if tokens else 5
-    for t in tokens:
-        typ = color(f"{t.type:<{width}}", C.MAGENTA, enable_color)
-        lex = color(repr(t.lexeme), C.GREEN if t.type not in {"EOF"} else C.GRAY, enable_color)
-        pos = color(f"{t.line}:{t.column}", C.CYAN, enable_color)
-        lines.append(f"{pos} {typ} {lex}")
-    return "\n".join(lines)
-
-
-def summarize_tokens(tokens: List[Token]) -> str:
-    c = Counter(t.type for t in tokens)
-    items = ", ".join(f"{k}={v}" for k, v in c.most_common(12))
-    return f"{len(tokens)} tokens | {items}"
-
-
-def pretty_symbols(symbols: Dict[str, str], enable_color: bool = False) -> str:
-    if not symbols:
-        return color("(vide)", C.GRAY, enable_color)
-    lines = [color("SYMBOLS", C.BOLD + C.BLUE, enable_color)]
-    for name, kind in sorted(symbols.items()):
-        lines.append(f"  {color(name, C.GREEN, enable_color)} : {color(kind, C.MAGENTA, enable_color)}")
-    return "\n".join(lines)
-
-
-def source_excerpt(source: str, line: int, context: int = 0) -> str:
-    lines = source.splitlines()
-    if 1 <= line <= len(lines):
-        return lines[line - 1]
-    return ""
-
-
-def print_diagnostics(diags: List[Diagnostic], source: str, enable_color: bool = False):
-    for d in diags:
-        print(d.format(source_excerpt(source, d.line), enable_color))
-        print()
-
-
-def tree_repr(node: Any, indent: str = "", last: bool = True) -> str:
-    if node is None:
-        return indent + ("└── " if last else "├── ") + "None\n"
-    label = type(node).__name__
-    if isinstance(node, (str, int, float, bool)) or node is None:
-        return indent + ("└── " if last else "├── ") + repr(node) + "\n"
-    if isinstance(node, list):
-        s = indent + ("└── " if last else "├── ") + "[\n"
-        for i, item in enumerate(node):
-            s += tree_repr(item, indent + ("    " if last else "│   "), i == len(node) - 1)
-        s += indent + ("    " if last else "│   ") + "]\n"
-        return s
-    if hasattr(node, "__dict__"):
-        s = indent + ("└── " if last else "├── ") + f"{label}\n"
-        items = list(node.__dict__.items())
-        for i, (k, v) in enumerate(items):
-            branch = "    " if last else "│   "
-            s += indent + branch + f"{'└── ' if i == len(items)-1 else '├── '}{k}: "
-            if isinstance(v, (str, int, float, bool)) or v is None:
-                s += repr(v) + "\n"
+    def infer_stmt(self, s: Stmt):
+        if isinstance(s, Block):
+            self.push()
+            for st in s.stmts:
+                self.infer_stmt(st)
+            self.pop()
+        elif isinstance(s, VarDecl):
+            if s.value is not None:
+                t = self.infer_expr(s.value)
             else:
-                s = s.rstrip("\n") + "\n" + tree_repr(v, indent + branch + ("    " if i == len(items)-1 else "│   "), True)
+                t = self.from_type_node(s.typ) if s.typ else self.fresh()
+            if s.typ is not None:
+                self.unify(t, self.from_type_node(s.typ), s.span)
+            self.define(s.name, t, s.span)
+        elif isinstance(s, Assign):
+            if isinstance(s.target, Var):
+                target_t = self.lookup(s.target.name, s.span)
+                val_t = self.infer_expr(s.value)
+                self.unify(target_t, val_t, s.span)
+            else:
+                # keep minimal but useful
+                target_t = self.infer_expr(s.target)
+                val_t = self.infer_expr(s.value)
+                self.unify(target_t, val_t, s.span)
+        elif isinstance(s, IfStmt):
+            ct = self.infer_expr(s.cond)
+            self.unify(ct, TPrim("bool"), s.span)
+            self.infer_stmt(s.then_branch)
+            if s.else_branch:
+                self.infer_stmt(s.else_branch)
+        elif isinstance(s, WhileStmt):
+            ct = self.infer_expr(s.cond)
+            self.unify(ct, TPrim("bool"), s.span)
+            self.infer_stmt(s.body)
+        elif isinstance(s, ReturnStmt):
+            if self.current_return is None:
+                return
+            if s.value is None:
+                self.unify(self.current_return, TPrim("void"), s.span)
+            else:
+                self.unify(self.current_return, self.infer_expr(s.value), s.span)
+        elif isinstance(s, ExprStmt):
+            self.infer_expr(s.expr)
+        elif isinstance(s, BreakStmt) or isinstance(s, ContinueStmt):
+            pass
+        else:
+            raise error(f"Instruction non supportée: {type(s).__name__}", s.span, "E0211")
+
+    def infer_decl(self, d: Decl):
+        if isinstance(d, ConstDecl):
+            t = self.infer_expr(d.value)
+            if d.typ is not None:
+                self.unify(t, self.from_type_node(d.typ), d.span)
+            self.define(d.name, t, d.span)
+        elif isinstance(d, StructDecl):
+            fields = {}
+            for f in d.fields:
+                fields[f.name] = self.from_type_node(f.typ)
+            self.structs[d.name] = fields
+            self.define(d.name, TStruct(d.name, fields), d.span)
+        elif isinstance(d, FunctionDecl):
+            param_types = [self.from_type_node(p.typ) for p in d.params]
+            ret_t = self.from_type_node(d.return_type) if d.return_type else self.fresh()
+            ftype = TFunc(param_types, ret_t)
+            self.funcs[d.name] = ftype
+            self.define(d.name, ftype, d.span)
+        else:
+            raise error("Déclaration inconnue", d.span, "E0212")
+
+    def analyze(self, prog: Program):
+        self.push()
+        # first pass: collect top-level decls
+        for d in prog.decls:
+            self.infer_decl(d)
+        # second pass: bodies
+        for d in prog.decls:
+            if isinstance(d, FunctionDecl):
+                self.push()
+                self.current_return = self.funcs[d.name].ret
+                for p, pt in zip(d.params, self.funcs[d.name].params):
+                    self.define(p.name, pt, p.span)
+                    if p.default is not None:
+                        self.unify(pt, self.infer_expr(p.default), p.span)
+                self.infer_stmt(d.body)
+                self.current_return = None
+                self.pop()
+        self.pop()
+
+
+def show_type(t: Type) -> str:
+    t = prune(t)
+    if isinstance(t, TPrim):
+        return t.name
+    if isinstance(t, TArray):
+        return f"[{show_type(t.elem)}]"
+    if isinstance(t, TOpt):
+        return f"{show_type(t.inner)}?"
+    if isinstance(t, TFunc):
+        return f"({', '.join(show_type(p) for p in t.params)}) => {show_type(t.ret)}"
+    if isinstance(t, TStruct):
+        return t.name
+    if isinstance(t, TVar):
+        return repr(t)
+    return "<?>"
+
+# ---------------------------------------------------------------------------
+# Optimizer: constant folding & simplifications
+# ---------------------------------------------------------------------------
+
+class Optimizer:
+    def fold_expr(self, e: Expr) -> Expr:
+        if isinstance(e, Unary):
+            e = dataclasses.replace(e, expr=self.fold_expr(e.expr))
+            if isinstance(e.expr, Literal):
+                v = e.expr.value
+                if e.op == "-" and isinstance(v, (int, float)):
+                    return Literal(e.span, -v, e.expr.lit_kind)
+                if e.op == "+" and isinstance(v, (int, float)):
+                    return e.expr
+                if e.op == "!" and isinstance(v, bool):
+                    return Literal(e.span, not v, "bool")
+        elif isinstance(e, Binary):
+            left = self.fold_expr(e.left)
+            right = self.fold_expr(e.right)
+            e = dataclasses.replace(e, left=left, right=right)
+            if isinstance(left, Literal) and isinstance(right, Literal):
+                try:
+                    return self.eval_binary(left, e.op, right, e.span)
+                except Exception:
+                    pass
+            # algebraic simplifications
+            if e.op == "+":
+                if is_lit_int(left, 0): return right
+                if is_lit_int(right, 0): return left
+            if e.op == "*":
+                if is_lit_int(left, 1): return right
+                if is_lit_int(right, 1): return left
+                if is_lit_int(left, 0) or is_lit_int(right, 0): return Literal(e.span, 0, "int")
+            if e.op == "&&":
+                if is_lit_bool(left, False): return left
+                if is_lit_bool(right, False): return right
+                if is_lit_bool(left, True): return right
+                if is_lit_bool(right, True): return left
+            if e.op == "||":
+                if is_lit_bool(left, True): return left
+                if is_lit_bool(right, True): return right
+                if is_lit_bool(left, False): return right
+                if is_lit_bool(right, False): return left
+            if e.op == "??":
+                if isinstance(left, Literal) and left.value is not None:
+                    return left
+        elif isinstance(e, Ternary):
+            cond = self.fold_expr(e.cond)
+            then_e = self.fold_expr(e.then_expr)
+            else_e = self.fold_expr(e.else_expr)
+            if is_lit_bool(cond, True):
+                return then_e
+            if is_lit_bool(cond, False):
+                return else_e
+            e = dataclasses.replace(e, cond=cond, then_expr=then_e, else_expr=else_e)
+        elif isinstance(e, Call):
+            return dataclasses.replace(e, callee=self.fold_expr(e.callee), args=[self.fold_expr(a) for a in e.args])
+        elif isinstance(e, Index):
+            return dataclasses.replace(e, target=self.fold_expr(e.target), index=self.fold_expr(e.index))
+        elif isinstance(e, Member):
+            return dataclasses.replace(e, target=self.fold_expr(e.target))
+        elif isinstance(e, Lambda):
+            return dataclasses.replace(e, body=self.fold_expr(e.body))
+        elif isinstance(e, ArrayLit):
+            return dataclasses.replace(e, items=[self.fold_expr(i) for i in e.items])
+        return e
+
+    def eval_binary(self, left: Literal, op: str, right: Literal, span: Span) -> Literal:
+        a, b = left.value, right.value
+        if op == "+":
+            return Literal(span, a + b, infer_lit_kind(a + b))
+        if op == "-":
+            return Literal(span, a - b, infer_lit_kind(a - b))
+        if op == "*":
+            return Literal(span, a * b, infer_lit_kind(a * b))
+        if op == "/":
+            return Literal(span, a / b, infer_lit_kind(a / b))
+        if op == "%":
+            return Literal(span, a % b, infer_lit_kind(a % b))
+        if op == "**":
+            return Literal(span, a ** b, infer_lit_kind(a ** b))
+        if op == "==":
+            return Literal(span, a == b, "bool")
+        if op == "!=":
+            return Literal(span, a != b, "bool")
+        if op == "<":
+            return Literal(span, a < b, "bool")
+        if op == "<=":
+            return Literal(span, a <= b, "bool")
+        if op == ">":
+            return Literal(span, a > b, "bool")
+        if op == ">=":
+            return Literal(span, a >= b, "bool")
+        if op == "&&":
+            return Literal(span, bool(a and b), "bool")
+        if op == "||":
+            return Literal(span, bool(a or b), "bool")
+        if op == "??":
+            return left if a is not None else right
+        raise ValueError(op)
+
+    def fold_stmt(self, s: Stmt) -> Stmt:
+        if isinstance(s, Block):
+            return Block(s.span, [self.fold_stmt(x) for x in s.stmts])
+        if isinstance(s, VarDecl):
+            return dataclasses.replace(s, value=self.fold_expr(s.value) if s.value else None)
+        if isinstance(s, Assign):
+            return dataclasses.replace(s, target=self.fold_expr(s.target), value=self.fold_expr(s.value))
+        if isinstance(s, IfStmt):
+            cond = self.fold_expr(s.cond)
+            then_b = self.fold_stmt(s.then_branch)
+            else_b = self.fold_stmt(s.else_branch) if s.else_branch else None
+            if is_lit_bool(cond, True):
+                return then_b
+            if is_lit_bool(cond, False):
+                return else_b or Block(s.span, [])
+            return IfStmt(s.span, cond, then_b, else_b)
+        if isinstance(s, WhileStmt):
+            cond = self.fold_expr(s.cond)
+            body = self.fold_stmt(s.body)
+            if is_lit_bool(cond, False):
+                return Block(s.span, [])
+            return WhileStmt(s.span, cond, body)
+        if isinstance(s, ReturnStmt):
+            return dataclasses.replace(s, value=self.fold_expr(s.value) if s.value else None)
+        if isinstance(s, ExprStmt):
+            return dataclasses.replace(s, expr=self.fold_expr(s.expr))
         return s
-    return indent + ("└── " if last else "├── ") + repr(node) + "\n"
+
+    def fold_decl(self, d: Decl) -> Decl:
+        if isinstance(d, ConstDecl):
+            return dataclasses.replace(d, value=self.fold_expr(d.value))
+        if isinstance(d, FunctionDecl):
+            return dataclasses.replace(d, body=self.fold_stmt(d.body))
+        return d
+
+    def optimize(self, prog: Program) -> Program:
+        return Program(prog.span, [self.fold_decl(d) for d in prog.decls])
 
 
-# -----------------------------
-# Main pipeline
-# -----------------------------
+def is_lit_int(e: Expr, v: int) -> bool:
+    return isinstance(e, Literal) and e.lit_kind == "int" and e.value == v
 
-def run_source(
-    source: str,
-    file: str = "<stdin>",
-    dump_tokens: bool = False,
-    dump_ast: bool = False,
-    dump_tree: bool = False,
-    show_symbols: bool = False,
-    show_stats: bool = False,
-    json_only: bool = False,
-    check_undefined: bool = False,
-    force_color: Optional[bool] = None,
-):
-    use_color = supports_color(force_color)
+def is_lit_bool(e: Expr, v: bool) -> bool:
+    return isinstance(e, Literal) and e.lit_kind == "bool" and e.value == v
 
-    lexer = Lexer(source, file)
-    tokens, lex_diags = lexer.scan_tokens()
+def infer_lit_kind(v: Any) -> str:
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, int):
+        return "int"
+    if isinstance(v, float):
+        return "float"
+    if isinstance(v, str):
+        return "string"
+    if v is None:
+        return "null"
+    return "undefined"
 
-    parser = Parser(tokens)
-    ast = parser.parse()
+# ---------------------------------------------------------------------------
+# Interpreter
+# ---------------------------------------------------------------------------
 
-    all_diags = []
-    all_diags.extend(lex_diags)
-    all_diags.extend(parser.diagnostics)
-    all_diags.extend(parser.symbol_errors)
+class ReturnSignal(Exception):
+    def __init__(self, value):
+        self.value = value
 
-    if check_undefined:
-        checker = ScopeChecker()
-        checker.visit(ast, file)
-        all_diags.extend(checker.errors)
+class BreakSignal(Exception):
+    pass
 
-    if json_only:
-        print(ast_to_json(ast))
-        return ast, all_diags, parser.symbols, tokens
+class ContinueSignal(Exception):
+    pass
 
+class Env:
+    def __init__(self, parent: Optional["Env"] = None):
+        self.parent = parent
+        self.values: Dict[str, Any] = {}
+        self.consts: set[str] = set()
+
+    def set(self, name: str, value: Any, const: bool = False):
+        self.values[name] = value
+        if const:
+            self.consts.add(name)
+
+    def get(self, name: str) -> Any:
+        if name in self.values:
+            return self.values[name]
+        if self.parent:
+            return self.parent.get(name)
+        raise error(f"Identifiant non défini: {name}", None, "E0301")
+
+    def assign(self, name: str, value: Any):
+        if name in self.values:
+            if name in self.consts:
+                raise error(f"Affectation à une constante: {name}", None, "E0302")
+            self.values[name] = value
+            return
+        if self.parent:
+            self.parent.assign(name, value)
+            return
+        raise error(f"Identifiant non défini: {name}", None, "E0301")
+
+
+class Interpreter:
+    def __init__(self, prog: Program):
+        self.prog = prog
+        self.global_env = Env()
+        self.functions: Dict[str, FunctionDecl] = {}
+        self.structs: Dict[str, StructDecl] = {}
+
+    def load(self):
+        for d in self.prog.decls:
+            if isinstance(d, ConstDecl):
+                self.global_env.set(d.name, self.eval_expr(d.value, self.global_env), True)
+            elif isinstance(d, FunctionDecl):
+                self.functions[d.name] = d
+                self.global_env.set(d.name, d, True)
+            elif isinstance(d, StructDecl):
+                self.structs[d.name] = d
+                self.global_env.set(d.name, d, True)
+
+    def call_function(self, fn: FunctionDecl, args: List[Any]) -> Any:
+        env = Env(self.global_env)
+        for p, a in zip(fn.params, args):
+            env.set(p.name, a, False)
+        try:
+            self.exec_block(fn.body, env)
+        except ReturnSignal as r:
+            return r.value
+        return None
+
+    def exec_block(self, block: Block, env: Env):
+        local = Env(env)
+        for s in block.stmts:
+            self.exec_stmt(s, local)
+
+    def exec_stmt(self, s: Stmt, env: Env):
+        if isinstance(s, Block):
+            self.exec_block(s, env)
+        elif isinstance(s, VarDecl):
+            val = self.eval_expr(s.value, env) if s.value else None
+            env.set(s.name, val, s.is_const)
+        elif isinstance(s, Assign):
+            if isinstance(s.target, Var):
+                env.assign(s.target.name, self.eval_expr(s.value, env))
+            else:
+                # minimal support
+                raise error("Affectation complexe non supportée à l'exécution", s.span, "E0303")
+        elif isinstance(s, IfStmt):
+            if truthy(self.eval_expr(s.cond, env)):
+                self.exec_stmt(s.then_branch, env)
+            elif s.else_branch:
+                self.exec_stmt(s.else_branch, env)
+        elif isinstance(s, WhileStmt):
+            while truthy(self.eval_expr(s.cond, env)):
+                try:
+                    self.exec_stmt(s.body, env)
+                except ContinueSignal:
+                    continue
+                except BreakSignal:
+                    break
+        elif isinstance(s, ReturnStmt):
+            raise ReturnSignal(self.eval_expr(s.value, env) if s.value else None)
+        elif isinstance(s, BreakStmt):
+            raise BreakSignal()
+        elif isinstance(s, ContinueStmt):
+            raise ContinueSignal()
+        elif isinstance(s, ExprStmt):
+            self.eval_expr(s.expr, env)
+        else:
+            raise error(f"Instruction non supportée: {type(s).__name__}", s.span, "E0304")
+
+    def eval_expr(self, e: Optional[Expr], env: Env) -> Any:
+        if e is None:
+            return None
+        if isinstance(e, Literal):
+            return e.value
+        if isinstance(e, Var):
+            v = env.get(e.name)
+            if isinstance(v, FunctionDecl):
+                def _fn(*args):
+                    return self.call_function(v, list(args))
+                return _fn
+            return v
+        if isinstance(e, ArrayLit):
+            return [self.eval_expr(x, env) for x in e.items]
+        if isinstance(e, Unary):
+            x = self.eval_expr(e.expr, env)
+            if e.op == "-":
+                return -x
+            if e.op == "+":
+                return +x
+            if e.op == "!":
+                return not truthy(x)
+            if e.op == "++":
+                return x + 1
+            if e.op == "--":
+                return x - 1
+        if isinstance(e, Binary):
+            if e.op == "??":
+                left = self.eval_expr(e.left, env)
+                return left if left is not None else self.eval_expr(e.right, env)
+            if e.op == "|>":
+                left = self.eval_expr(e.left, env)
+                right = self.eval_expr(e.right, env)
+                return right(left) if callable(right) else right
+            a = self.eval_expr(e.left, env)
+            # short-circuit
+            if e.op == "&&":
+                return truthy(a) and truthy(self.eval_expr(e.right, env))
+            if e.op == "||":
+                return truthy(a) or truthy(self.eval_expr(e.right, env))
+            b = self.eval_expr(e.right, env)
+            return eval_binary_runtime(a, e.op, b)
+        if isinstance(e, Ternary):
+            return self.eval_expr(e.then_expr, env) if truthy(self.eval_expr(e.cond, env)) else self.eval_expr(e.else_expr, env)
+        if isinstance(e, Call):
+            callee = self.eval_expr(e.callee, env)
+            args = [self.eval_expr(a, env) for a in e.args]
+            if isinstance(callee, FunctionDecl):
+                return self.call_function(callee, args)
+            if callable(callee):
+                return callee(*args)
+            raise error("Appel invalide", e.span, "E0305")
+        if isinstance(e, Lambda):
+            def fn(*args):
+                local = Env(env)
+                for (n, _), a in zip(e.params, args):
+                    local.set(n, a, False)
+                return self.eval_expr(e.body, local)
+            return fn
+        if isinstance(e, Index):
+            return self.eval_expr(e.target, env)[self.eval_expr(e.index, env)]
+        if isinstance(e, Member):
+            obj = self.eval_expr(e.target, env)
+            if isinstance(obj, dict):
+                return obj[e.name]
+            if isinstance(obj, StructDecl):
+                return obj
+            raise error("Accès membre invalide à l'exécution", e.span, "E0306")
+        raise error(f"Expression non supportée: {type(e).__name__}", e.span, "E0307")
+
+    def run(self):
+        self.load()
+        # execute top-level statements through a synthetic main if present
+        if "main" in self.functions:
+            return self.call_function(self.functions["main"], [])
+        # otherwise execute top-level consts only
+        return None
+
+
+def truthy(v: Any) -> bool:
+    return bool(v)
+
+def eval_binary_runtime(a: Any, op: str, b: Any) -> Any:
+    if op == "+": return a + b
+    if op == "-": return a - b
+    if op == "*": return a * b
+    if op == "/": return a / b
+    if op == "%": return a % b
+    if op == "**": return a ** b
+    if op == "==": return a == b
+    if op == "!=": return a != b
+    if op == "<": return a < b
+    if op == "<=": return a <= b
+    if op == ">": return a > b
+    if op == ">=": return a >= b
+    raise error(f"Opérateur non supporté: {op}", None, "E0308")
+
+# ---------------------------------------------------------------------------
+# Pretty printer
+# ---------------------------------------------------------------------------
+
+def indent(n: int) -> str:
+    return "  " * n
+
+def pp_type(t: Optional[TypeNode]) -> str:
+    if t is None:
+        return "<?>"
+    if isinstance(t, TypeName):
+        base = t.name + ("?" if t.optional else "")
+        if t.args:
+            base += "<" + ", ".join(pp_type(x) for x in t.args) + ">"
+        return base
+    if isinstance(t, ArrayTypeNode):
+        return f"[{pp_type(t.elem)}]"
+    if isinstance(t, FunctionTypeNode):
+        return "(" + ", ".join(pp_type(x) for x in t.params) + ") => " + pp_type(t.ret)
+    return "<?>"
+
+def pp_expr(e: Expr) -> str:
+    if isinstance(e, Literal):
+        return repr(e.value) if e.lit_kind != "string" else f'"{e.value}"'
+    if isinstance(e, Var):
+        return e.name
+    if isinstance(e, Unary):
+        return f"({e.op}{pp_expr(e.expr)})"
+    if isinstance(e, Binary):
+        return f"({pp_expr(e.left)} {e.op} {pp_expr(e.right)})"
+    if isinstance(e, Ternary):
+        return f"({pp_expr(e.cond)} ? {pp_expr(e.then_expr)} : {pp_expr(e.else_expr)})"
+    if isinstance(e, Call):
+        return f"{pp_expr(e.callee)}({', '.join(pp_expr(a) for a in e.args)})"
+    if isinstance(e, Index):
+        return f"{pp_expr(e.target)}[{pp_expr(e.index)}]"
+    if isinstance(e, Member):
+        return f"{pp_expr(e.target)}.{e.name}"
+    if isinstance(e, Lambda):
+        ps = ", ".join(f"{n}: {pp_type(t)}" if t else n for n, t in e.params)
+        return f"({ps}) => {pp_expr(e.body)}"
+    if isinstance(e, ArrayLit):
+        return f"[{', '.join(pp_expr(x) for x in e.items)}]"
+    return type(e).__name__
+
+def pp_stmt(s: Stmt, lvl: int = 0) -> str:
+    p = indent(lvl)
+    if isinstance(s, Block):
+        return p + "{\n" + "\n".join(pp_stmt(x, lvl + 1) for x in s.stmts) + ("\n" if s.stmts else "") + p + "}"
+    if isinstance(s, VarDecl):
+        c = "const " if s.is_const else ""
+        t = f": {pp_type(s.typ)}" if s.typ else ""
+        v = f" = {pp_expr(s.value)}" if s.value else ""
+        return f"{p}{c}{s.name}{t}{v};"
+    if isinstance(s, Assign):
+        return f"{p}{pp_expr(s.target)} {s.op} {pp_expr(s.value)};"
+    if isinstance(s, IfStmt):
+        out = f"{p}if {pp_expr(s.cond)} {pp_stmt(s.then_branch, lvl)}"
+        if s.else_branch:
+            out += " else " + pp_stmt(s.else_branch, lvl)
+        return out
+    if isinstance(s, WhileStmt):
+        return f"{p}while {pp_expr(s.cond)} {pp_stmt(s.body, lvl)}"
+    if isinstance(s, ReturnStmt):
+        return f"{p}return {pp_expr(s.value) if s.value else ''};"
+    if isinstance(s, BreakStmt):
+        return f"{p}break;"
+    if isinstance(s, ContinueStmt):
+        return f"{p}continue;"
+    if isinstance(s, ExprStmt):
+        return f"{p}{pp_expr(s.expr)};"
+    return p + type(s).__name__
+
+def pp_decl(d: Decl) -> str:
+    if isinstance(d, ConstDecl):
+        t = f": {pp_type(d.typ)}" if d.typ else ""
+        return f"const {d.name}{t} = {pp_expr(d.value)};"
+    if isinstance(d, StructDecl):
+        body = "\n".join(f"  {f.name}: {pp_type(f.typ)};" for f in d.fields)
+        return f"struct {d.name} {{\n{body}\n}}"
+    if isinstance(d, FunctionDecl):
+        gen = f"<{', '.join(d.type_params)}>" if d.type_params else ""
+        ps = ", ".join(f"{p.name}: {pp_type(p.typ)}" for p in d.params)
+        rt = f": {pp_type(d.return_type)}" if d.return_type else ""
+        return f"function {d.name}{gen}({ps}){rt} {pp_stmt(d.body)}"
+    return type(d).__name__
+
+def pp_program(p: Program) -> str:
+    return "\n\n".join(pp_decl(d) for d in p.decls)
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def format_token(tok: Token) -> str:
+    kind = tok.kind.name.lower()
+    return f"{kind:<6} {tok.value!r} @ {tok.span.line}:{tok.span.col}"
+
+def count_stmt(s: Stmt) -> int:
+    if isinstance(s, Block):
+        return 1 + sum(count_stmt(x) for x in s.stmts)
+    if isinstance(s, IfStmt):
+        return 1 + count_stmt(s.then_branch) + (count_stmt(s.else_branch) if s.else_branch else 0)
+    if isinstance(s, WhileStmt):
+        return 1 + count_stmt(s.body)
+    return 1
+
+def count_expr(e: Optional[Expr]) -> int:
+    if e is None:
+        return 0
+    if isinstance(e, (Literal, Var)):
+        return 1
+    if isinstance(e, Unary):
+        return 1 + count_expr(e.expr)
+    if isinstance(e, Binary):
+        return 1 + count_expr(e.left) + count_expr(e.right)
+    if isinstance(e, Ternary):
+        return 1 + count_expr(e.cond) + count_expr(e.then_expr) + count_expr(e.else_expr)
+    if isinstance(e, Call):
+        return 1 + count_expr(e.callee) + sum(count_expr(a) for a in e.args)
+    if isinstance(e, Index):
+        return 1 + count_expr(e.target) + count_expr(e.index)
+    if isinstance(e, Member):
+        return 1 + count_expr(e.target)
+    if isinstance(e, Lambda):
+        return 1 + count_expr(e.body)
+    if isinstance(e, ArrayLit):
+        return 1 + sum(count_expr(i) for i in e.items)
+    return 1
+
+def program_stats(prog: Program) -> Dict[str, int]:
+    decls = len(prog.decls)
+    funcs = sum(isinstance(d, FunctionDecl) for d in prog.decls)
+    consts = sum(isinstance(d, ConstDecl) for d in prog.decls)
+    structs = sum(isinstance(d, StructDecl) for d in prog.decls)
+    stmts = 0
+    exprs = 0
+    for d in prog.decls:
+        if isinstance(d, FunctionDecl):
+            stmts += count_stmt(d.body)
+            for p in d.params:
+                exprs += count_expr(p.default)
+        elif isinstance(d, ConstDecl):
+            exprs += count_expr(d.value)
+    return {
+        "decls": decls,
+        "functions": funcs,
+        "consts": consts,
+        "structs": structs,
+        "statements": stmts,
+        "expressions": exprs,
+    }
+
+
+def compile_source(src: str, file: str = "<stdin>", run: bool = False, dump_ast: bool = False, optimize: bool = True,
+                   dump_tokens: bool = False, show_stats: bool = False):
+    lex = Lexer(src, file)
+    tokens = lex.tokenize()
     if dump_tokens:
-        print(token_table(tokens, use_color))
+        print(Color.CYAN + "=== TOKENS ===" + Color.RESET)
+        for t in tokens:
+            print(format_token(t))
         print()
+    parser = Parser(tokens, file)
+    prog = parser.parse()
+    if parser.errors:
+        for e in parser.errors:
+            print(Color.RED + str(e) + Color.RESET, file=sys.stderr)
+        raise SystemExit(1)
+
+    if optimize:
+        prog = Optimizer().optimize(prog)
+
+    infer = Infer()
+    infer.analyze(prog)
 
     if dump_ast:
-        title = color("AST", C.BOLD + C.BLUE, use_color)
-        print(title)
-        print(ast_to_json(ast))
-        print()
-
-    if dump_tree:
-        title = color("AST TREE", C.BOLD + C.BLUE, use_color)
-        print(title)
-        print(tree_repr(ast))
-        print()
-
-    if show_symbols:
-        print(pretty_symbols(parser.symbols, use_color))
+        print(Color.CYAN + "=== AST ===" + Color.RESET)
+        print(pp_program(prog))
         print()
 
     if show_stats:
-        stats = [
-            color("STATS", C.BOLD + C.BLUE, use_color),
-            f"  tokens: {len(tokens)}",
-            f"  declarations: {len(getattr(ast, 'declarations', []))}",
-            f"  imports: {len(getattr(ast, 'imports', []))}",
-            f"  diagnostics: {len(all_diags)}",
-        ]
-        print("\n".join(stats))
+        st = program_stats(prog)
+        print(Color.MAGENTA + "=== STATISTIQUES ===" + Color.RESET)
+        for k, v in st.items():
+            print(f"{k:>12}: {v}")
         print()
 
-    if all_diags:
-        title = color("DIAGNOSTICS", C.BOLD + C.RED, use_color)
-        print(title)
-        print_diagnostics(all_diags, source, use_color)
+    if run:
+        interp = Interpreter(prog)
+        result = interp.run()
+        if result is not None:
+            print(Color.GREEN + f"Résultat: {result}" + Color.RESET)
 
-    return ast, all_diags, parser.symbols, tokens
+    print(Color.GREEN + "Compilation réussie: analyse lexicale, syntaxique et sémantique OK." + Color.RESET)
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        prog="minilangpp.py",
-        description="MiniLang++ Part A — lexer, parser, AST, diagnostics",
-    )
+def main(argv: List[str]):
+    import argparse
+    ap = argparse.ArgumentParser(description="MiniLang++ TP compiler/interpreter")
     ap.add_argument("file", nargs="?", help="source file (.ml)")
-    ap.add_argument("--dump-tokens", action="store_true", help="show token stream")
-    ap.add_argument("--dump-ast", action="store_true", help="show AST as JSON")
-    ap.add_argument("--dump-tree", action="store_true", help="show AST tree")
-    ap.add_argument("--symbols", action="store_true", help="show symbol table")
-    ap.add_argument("--stats", action="store_true", help="show compilation stats")
-    ap.add_argument("--json", action="store_true", help="print only AST JSON")
-    ap.add_argument("--check-undefined", action="store_true", help="run a simple undefined identifier pass")
-    ap.add_argument("--color", action="store_true", help="force ANSI colors")
-    ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
-    args = ap.parse_args()
+    ap.add_argument("--dump-ast", action="store_true", help="Afficher l'AST formaté")
+    ap.add_argument("--tokens", action="store_true", help="Afficher la liste des tokens")
+    ap.add_argument("--stats", action="store_true", help="Afficher les statistiques du programme")
+    ap.add_argument("--no-opt", action="store_true", help="Désactiver les optimisations")
+    ap.add_argument("--run", action="store_true", help="Exécuter main() si elle existe")
+    ap.add_argument("--repl", action="store_true", help="Ouvrir un REPL interactif")
+    args = ap.parse_args(argv)
 
-    force_color = None
-    if args.color:
-        force_color = True
-    if args.no_color:
-        force_color = False
+    if args.repl:
+        print(Color.MAGENTA + "MiniLang++ REPL. Tape `:quit` pour sortir." + Color.RESET)
+        buf = []
+        while True:
+            try:
+                line = input("ml++> ")
+            except EOFError:
+                break
+            if line.strip() in {":quit", ":q"}:
+                break
+            buf.append(line)
+            if line.strip().endswith(";") or line.strip().endswith("}"):
+                src = "\n".join(buf)
+                try:
+                    compile_source(src, "<repl>", run=True, dump_ast=args.dump_ast, optimize=not args.no_opt,
+                                  dump_tokens=args.tokens, show_stats=args.stats)
+                except SystemExit:
+                    pass
+                except MiniLangError as e:
+                    print(Color.RED + str(e) + Color.RESET)
+                buf = []
+        return 0
 
-    if args.file:
-        with open(args.file, "r", encoding="utf-8") as f:
-            source = f.read()
-        run_source(
-            source,
-            args.file,
-            dump_tokens=args.dump_tokens,
-            dump_ast=args.dump_ast,
-            dump_tree=args.dump_tree,
-            show_symbols=args.symbols,
-            show_stats=args.stats,
-            json_only=args.json,
-            check_undefined=args.check_undefined,
-            force_color=force_color,
-        )
-    else:
-        source = sys.stdin.read()
-        run_source(
-            source,
-            "<stdin>",
-            dump_tokens=args.dump_tokens,
-            dump_ast=args.dump_ast,
-            dump_tree=args.dump_tree,
-            show_symbols=args.symbols,
-            show_stats=args.stats,
-            json_only=args.json,
-            check_undefined=args.check_undefined,
-            force_color=force_color,
-        )
+    if not args.file:
+        print("Usage: python minilangpp.py <fichier.ml> [--dump-ast] [--run]")
+        return 1
 
+    with open(args.file, "r", encoding="utf-8") as f:
+        src = f.read()
+    compile_source(src, args.file, run=args.run, dump_ast=args.dump_ast, optimize=not args.no_opt,
+                   dump_tokens=args.tokens, show_stats=args.stats)
+    return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))
