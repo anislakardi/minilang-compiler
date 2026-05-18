@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -1687,6 +1686,799 @@ def eval_binary_runtime(a: Any, op: str, b: Any) -> Any:
     if op == ">=": return a >= b
     raise error(f"Opérateur non supporté: {op}", None, "E0308")
 
+
+# ---------------------------------------------------------------------------
+# PARTIE C — TAC / SSA / DATAFLOW / LLVM IR
+# ---------------------------------------------------------------------------
+
+@dataclass
+class TACInstr:
+    op: str
+    dest: str = ""
+    arg1: str = ""
+    arg2: str = ""
+    result_type: str = ""
+    target: str = ""
+    args: List[str] = dataclasses.field(default_factory=list)
+
+    def __str__(self) -> str:
+        if self.op == "label":
+            return f"{self.dest}:"
+        if self.op in {"jmp", "jz", "jnz"}:
+            if self.op == "jmp":
+                return f"  jmp {self.target}"
+            return f"  {self.op} {self.arg1}, {self.target}"
+        if self.op == "param":
+            return f"  param {self.arg1}"
+        if self.op == "call":
+            args = ", ".join(self.args)
+            return f"  {self.dest} = call {self.target}({args})"
+        if self.op == "ret":
+            return f"  ret {self.arg1}" if self.arg1 else "  ret"
+        if self.op == "phi":
+            return f"  {self.dest} = phi({self.arg1})"
+        if self.dest:
+            if self.arg2:
+                return f"  {self.dest} = {self.op} {self.arg1}, {self.arg2}"
+            if self.arg1:
+                return f"  {self.dest} = {self.op} {self.arg1}"
+            return f"  {self.dest} = {self.op}"
+        return f"  {self.op} {self.arg1} {self.arg2}".rstrip()
+
+
+class TACGenerator:
+    def __init__(self):
+        self.code: List[TACInstr] = []
+        self.temp_id = 0
+        self.label_id = 0
+
+    def new_temp(self) -> str:
+        self.temp_id += 1
+        return f"t{self.temp_id}"
+
+    def new_label(self, base: str = "L") -> str:
+        self.label_id += 1
+        return f"{base}{self.label_id}"
+
+    def emit(self, instr: TACInstr) -> None:
+        self.code.append(instr)
+
+    def gen_program(self, prog: Program) -> Dict[str, List[TACInstr]]:
+        out: Dict[str, List[TACInstr]] = {}
+        for d in prog.decls:
+            if isinstance(d, FunctionDecl):
+                self.code = []
+                self.temp_id = 0
+                self.label_id = 0
+                self.emit(TACInstr("label", dest=f"func_{d.name}"))
+                self.gen_block(d.body)
+                if not self.code or self.code[-1].op != "ret":
+                    self.emit(TACInstr("ret"))
+                out[d.name] = list(self.code)
+            elif isinstance(d, ConstDecl):
+                self.code = []
+                v = self.gen_expr(d.value)
+                self.emit(TACInstr("assign", dest=d.name, arg1=v))
+                out[f"const_{d.name}"] = list(self.code)
+        return out
+
+    def gen_block(self, block: Block) -> None:
+        for s in block.stmts:
+            self.gen_stmt(s)
+
+    def gen_stmt(self, s: Stmt) -> None:
+        if isinstance(s, Block):
+            self.gen_block(s)
+        elif isinstance(s, VarDecl):
+            if s.value is not None:
+                v = self.gen_expr(s.value)
+                self.emit(TACInstr("assign", dest=s.name, arg1=v))
+        elif isinstance(s, Assign):
+            if isinstance(s.target, Var):
+                v = self.gen_expr(s.value)
+                if s.op == "=":
+                    self.emit(TACInstr("assign", dest=s.target.name, arg1=v))
+                else:
+                    current = s.target.name
+                    t = self.new_temp()
+                    op = s.op[:-1] if s.op.endswith("=") else s.op
+                    self.emit(TACInstr(op, dest=t, arg1=current, arg2=v))
+                    self.emit(TACInstr("assign", dest=s.target.name, arg1=t))
+        elif isinstance(s, ExprStmt):
+            self.gen_expr(s.expr)
+        elif isinstance(s, ReturnStmt):
+            self.emit(TACInstr("ret", arg1=self.gen_expr(s.value)) if s.value else TACInstr("ret"))
+        elif isinstance(s, IfStmt):
+            self.gen_if(s)
+        elif isinstance(s, WhileStmt):
+            self.gen_while(s)
+
+    def gen_if(self, s: IfStmt) -> None:
+        l_then = self.new_label("then")
+        l_else = self.new_label("else")
+        l_end = self.new_label("end")
+        cond = self.gen_expr(s.cond)
+        self.emit(TACInstr("jz", arg1=cond, target=l_else))
+        self.emit(TACInstr("label", dest=l_then))
+        self.gen_stmt(s.then_branch)
+        self.emit(TACInstr("jmp", target=l_end))
+        self.emit(TACInstr("label", dest=l_else))
+        if s.else_branch:
+            self.gen_stmt(s.else_branch)
+        self.emit(TACInstr("label", dest=l_end))
+
+    def gen_while(self, s: WhileStmt) -> None:
+        l_cond = self.new_label("cond")
+        l_body = self.new_label("body")
+        l_end = self.new_label("wend")
+        self.emit(TACInstr("label", dest=l_cond))
+        cond = self.gen_expr(s.cond)
+        self.emit(TACInstr("jz", arg1=cond, target=l_end))
+        self.emit(TACInstr("label", dest=l_body))
+        self.gen_stmt(s.body)
+        self.emit(TACInstr("jmp", target=l_cond))
+        self.emit(TACInstr("label", dest=l_end))
+
+    def gen_expr(self, e: Expr) -> str:
+        if isinstance(e, Literal):
+            if e.lit_kind == "string":
+                return repr(e.value)
+            return str(e.value)
+        if isinstance(e, Var):
+            return e.name
+        if isinstance(e, Unary):
+            x = self.gen_expr(e.expr)
+            t = self.new_temp()
+            op = {"-": "neg", "+": "pos", "!": "not", "++": "inc", "--": "dec"}.get(e.op, e.op)
+            self.emit(TACInstr(op, dest=t, arg1=x))
+            return t
+        if isinstance(e, Binary):
+            left = self.gen_expr(e.left)
+            right = self.gen_expr(e.right)
+            t = self.new_temp()
+            self.emit(TACInstr(e.op, dest=t, arg1=left, arg2=right))
+            return t
+        if isinstance(e, Ternary):
+            c = self.gen_expr(e.cond)
+            t = self.new_temp()
+            l_then = self.new_label("tern_then")
+            l_else = self.new_label("tern_else")
+            l_end = self.new_label("tern_end")
+            self.emit(TACInstr("jz", arg1=c, target=l_else))
+            self.emit(TACInstr("label", dest=l_then))
+            v_then = self.gen_expr(e.then_expr)
+            self.emit(TACInstr("assign", dest=t, arg1=v_then))
+            self.emit(TACInstr("jmp", target=l_end))
+            self.emit(TACInstr("label", dest=l_else))
+            v_else = self.gen_expr(e.else_expr)
+            self.emit(TACInstr("assign", dest=t, arg1=v_else))
+            self.emit(TACInstr("label", dest=l_end))
+            return t
+        if isinstance(e, Call):
+            args = [self.gen_expr(a) for a in e.args]
+            t = self.new_temp()
+            target = pp_expr(e.callee) if not isinstance(e.callee, Var) else e.callee.name
+            self.emit(TACInstr("call", dest=t, target=target, args=args))
+            return t
+        if isinstance(e, Index):
+            base = self.gen_expr(e.target)
+            idx = self.gen_expr(e.index)
+            t = self.new_temp()
+            self.emit(TACInstr("index", dest=t, arg1=base, arg2=idx))
+            return t
+        if isinstance(e, Member):
+            base = self.gen_expr(e.target)
+            t = self.new_temp()
+            self.emit(TACInstr("field", dest=t, arg1=base, arg2=e.name))
+            return t
+        if isinstance(e, Lambda):
+            t = self.new_temp()
+            self.emit(TACInstr("lambda", dest=t, target=f"lambda_{t}"))
+            return t
+        if isinstance(e, ArrayLit):
+            items = [self.gen_expr(i) for i in e.items]
+            t = self.new_temp()
+            self.emit(TACInstr("array", dest=t, args=items))
+            return t
+        return "0"
+
+
+class SSABuilder:
+    def __init__(self):
+        self.versions: Dict[str, int] = {}
+
+    def rename(self, name: str) -> str:
+        self.versions[name] = self.versions.get(name, 0) + 1
+        return f"{name}{self.versions[name]}"
+
+    def build(self, instrs: List[TACInstr]) -> List[TACInstr]:
+        out: List[TACInstr] = []
+        env: Dict[str, str] = {}
+
+        def use(x: str) -> str:
+            if not x:
+                return x
+            if x.startswith("t") or x.isdigit() or x.startswith('"') or x.startswith("'"):
+                return x
+            return env.get(x, x)
+
+        for ins in instrs:
+            ins = dataclasses.replace(ins)
+            if ins.op == "label":
+                out.append(ins)
+                continue
+            if ins.arg1:
+                ins.arg1 = use(ins.arg1)
+            if ins.arg2:
+                ins.arg2 = use(ins.arg2)
+            if ins.args:
+                ins.args = [use(a) for a in ins.args]
+            if ins.dest and not ins.dest.startswith("t"):
+                renamed = self.rename(ins.dest)
+                env[ins.dest] = renamed
+                ins.dest = renamed
+            out.append(ins)
+        return out
+
+
+class DataflowAnalysis:
+    direction: str = "forward"
+
+    def analyze(self, instrs: List[TACInstr]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+
+class LiveVariables(DataflowAnalysis):
+    direction = "backward"
+
+    def analyze(self, instrs: List[TACInstr]) -> Dict[str, Any]:
+        live: set[str] = set()
+        per_line: List[set[str]] = []
+        for ins in reversed(instrs):
+            if ins.dest and ins.dest in live:
+                live.discard(ins.dest)
+            for a in [ins.arg1, ins.arg2, *ins.args]:
+                if a and not a.isdigit() and not (a.startswith('"') or a.startswith("'")):
+                    live.add(a)
+            per_line.append(set(live))
+        per_line.reverse()
+        return {"in": per_line, "out": live}
+
+
+class ReachingDefinitions(DataflowAnalysis):
+    direction = "forward"
+
+    def analyze(self, instrs: List[TACInstr]) -> Dict[str, Any]:
+        defs: Dict[str, int] = {}
+        per_line: List[Dict[str, int]] = []
+        for idx, ins in enumerate(instrs):
+            if ins.dest:
+                defs[ins.dest] = idx
+            per_line.append(dict(defs))
+        return {"out": per_line, "all": defs}
+
+
+class LLVMGenerator:
+    def __init__(self):
+        self.lines: List[str] = []
+
+    def emit(self, line: str) -> None:
+        self.lines.append(line)
+
+    def generate_from_tac(self, fn_name: str, instrs: List[TACInstr]) -> str:
+        self.lines = []
+        self.emit(f"define i32 @{fn_name}() {{")
+        self.emit("entry:")
+        reg_map: Dict[str, str] = {}
+
+        def reg(x: str) -> str:
+            if x in reg_map:
+                return reg_map[x]
+            if x.isdigit():
+                return x
+            if x.startswith('"') or x.startswith("'"):
+                return x
+            return f"%{x}"
+
+        for ins in instrs:
+            if ins.op == "label":
+                self.emit(f"{ins.dest}:")
+            elif ins.op == "assign":
+                self.emit(f"  %{ins.dest} = add i32 0, {reg(ins.arg1)}")
+                reg_map[ins.dest] = f"%{ins.dest}"
+            elif ins.op in {"+", "-", "*", "/", "%", "**"}:
+                llvm_op = {
+                    "+": "add i32",
+                    "-": "sub i32",
+                    "*": "mul i32",
+                    "/": "sdiv i32",
+                    "%": "srem i32",
+                    "**": "mul i32",
+                }[ins.op]
+                self.emit(f"  %{ins.dest} = {llvm_op} {reg(ins.arg1)}, {reg(ins.arg2)}")
+                reg_map[ins.dest] = f"%{ins.dest}"
+            elif ins.op == "ret":
+                if ins.arg1:
+                    self.emit(f"  ret i32 {reg(ins.arg1)}")
+                else:
+                    self.emit("  ret i32 0")
+            elif ins.op == "jmp":
+                self.emit(f"  br label %{ins.target}")
+            elif ins.op == "jz":
+                self.emit(f"  br i1 {reg(ins.arg1)}, label %{ins.target}, label %cont")
+            elif ins.op == "call":
+                args = ", ".join(f"i32 {reg(a)}" for a in ins.args)
+                self.emit(f"  %{ins.dest} = call i32 @{ins.target}({args})")
+                reg_map[ins.dest] = f"%{ins.dest}"
+            elif ins.dest:
+                if ins.arg2:
+                    self.emit(f"  %{ins.dest} = add i32 {reg(ins.arg1)}, {reg(ins.arg2)} ; {ins.op}")
+                elif ins.arg1:
+                    self.emit(f"  %{ins.dest} = add i32 0, {reg(ins.arg1)} ; {ins.op}")
+        self.emit("  ret i32 0")
+        self.emit("}")
+        return "\n".join(self.lines)
+
+
+# ---------------------------------------------------------------------------
+# Bytecode
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BCInstr:
+    op: str
+    arg: Any = None
+    arg2: Any = None
+    args: List[Any] = dataclasses.field(default_factory=list)
+
+    def __str__(self) -> str:
+        if self.op == "LABEL":
+            return f"{self.arg}:"
+        if self.op == "PUSH":
+            return f"  PUSH {self.arg!r}"
+        if self.op in {"LOAD", "STORE", "ASSIGN", "DECLARE", "CALL", "JUMP", "JUMP_IF_FALSE", "JUMP_IF_NOT_NONE", "MAKE_CLOSURE", "MEMBER"}:
+            if self.op == "CALL":
+                return f"  CALL {self.arg}"
+            if self.op == "MAKE_CLOSURE":
+                return f"  MAKE_CLOSURE {self.arg}"
+            if self.op == "MEMBER":
+                return f"  MEMBER {self.arg}"
+            return f"  {self.op} {self.arg}"
+        if self.op == "BUILD_ARRAY":
+            return f"  BUILD_ARRAY {self.arg}"
+        if self.op == "POP":
+            return "  POP"
+        if self.op == "DUP":
+            return "  DUP"
+        if self.op == "RETURN":
+            return "  RETURN"
+        if self.op in {"NEG", "POS", "NOT", "ADD", "SUB", "MUL", "DIV", "MOD", "POW",
+                       "EQ", "NE", "LT", "LE", "GT", "GE", "AND", "OR", "INDEX"}:
+            return f"  {self.op}"
+        return f"  {self.op} {self.arg} {self.arg2}".rstrip()
+
+
+@dataclass
+class BCFunction:
+    name: str
+    params: List[str]
+    code: List[BCInstr]
+
+    def __str__(self) -> str:
+        header = f"function {self.name}({', '.join(self.params)})"
+        body = "\n".join(str(i) for i in self.code)
+        return header + "\n" + body
+
+
+class BCClosure:
+    def __init__(self, fn: BCFunction, env: "BCEnv", module: Optional["BCModule"] = None):
+        self.fn = fn
+        self.env = env
+        self.module = module
+
+    def __call__(self, *args):
+        if self.module is None:
+            raise RuntimeError("BCClosure is missing its module reference")
+        vm = BytecodeVM(self.module)
+        return vm.call_closure(self, list(args))
+
+
+class BCEnv:
+    def __init__(self, parent: Optional["BCEnv"] = None):
+        self.parent = parent
+        self.values: Dict[str, Any] = {}
+        self.consts: set[str] = set()
+
+    def snapshot(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.parent is not None:
+            out.update(self.parent.snapshot())
+        out.update(self.values)
+        return out
+
+    def set(self, name: str, value: Any, const: bool = False):
+        self.values[name] = value
+        if const:
+            self.consts.add(name)
+
+    def get(self, name: str) -> Any:
+        if name in self.values:
+            return self.values[name]
+        if self.parent is not None:
+            return self.parent.get(name)
+        raise error(f"Identifiant non défini: {name}", None, "E0401")
+
+    def assign(self, name: str, value: Any):
+        if name in self.values:
+            if name in self.consts:
+                raise error(f"Affectation à une constante: {name}", None, "E0402")
+            self.values[name] = value
+            return
+        if self.parent is not None:
+            self.parent.assign(name, value)
+            return
+        raise error(f"Identifiant non défini: {name}", None, "E0401")
+
+
+@dataclass
+class BCModule:
+    functions: Dict[str, BCFunction] = dataclasses.field(default_factory=dict)
+    init_code: List[BCInstr] = dataclasses.field(default_factory=list)
+
+    def format(self) -> str:
+        chunks = []
+        if self.init_code:
+            chunks.append("init:")
+            chunks.extend(str(i) for i in self.init_code)
+            chunks.append("")
+        for fn in self.functions.values():
+            chunks.append(str(fn))
+            chunks.append("")
+        return "\n".join(chunks).rstrip() + "\n"
+
+
+class BytecodeCompiler:
+    def __init__(self):
+        self.module = BCModule()
+        self.lambda_id = 0
+        self.label_id = 0
+
+    def new_label(self, base: str = "L") -> str:
+        self.label_id += 1
+        return f"{base}{self.label_id}"
+
+    def new_lambda_name(self) -> str:
+        self.lambda_id += 1
+        return f"<lambda_{self.lambda_id}>"
+
+    def compile_program(self, prog: Program) -> BCModule:
+        # Compile function bodies first so they are available to lambdas/closures.
+        for d in prog.decls:
+            if isinstance(d, FunctionDecl):
+                self.module.functions[d.name] = self.compile_function_decl(d)
+        # Top-level consts become init code.
+        self.module.init_code = []
+        for d in prog.decls:
+            if isinstance(d, ConstDecl):
+                self.compile_const_decl(d, self.module.init_code)
+            elif isinstance(d, StructDecl):
+                # Keep struct declarations visible at runtime for reflection/debugging.
+                self.module.init_code.append(BCInstr("PUSH", d))
+                self.module.init_code.append(BCInstr("DECLARE", d.name, d.isinstance if False else None))
+        return self.module
+
+    def compile_function_decl(self, d: FunctionDecl) -> BCFunction:
+        code: List[BCInstr] = []
+        self.compile_block(d.body, code, break_stack=[], continue_stack=[])
+        if not code or code[-1].op != "RETURN":
+            code.append(BCInstr("PUSH", None))
+            code.append(BCInstr("RETURN"))
+        return BCFunction(d.name, [p.name for p in d.params], code)
+
+    def compile_lambda(self, params: List[Tuple[str, Optional[TypeNode]]], body: Expr) -> str:
+        name = self.new_lambda_name()
+        code: List[BCInstr] = []
+        self.compile_expr(body, code)
+        code.append(BCInstr("RETURN"))
+        self.module.functions[name] = BCFunction(name, [n for n, _ in params], code)
+        return name
+
+    def compile_const_decl(self, d: ConstDecl, out: List[BCInstr]) -> None:
+        self.compile_expr(d.value, out)
+        out.append(BCInstr("DECLARE", d.name, d.is_const))
+
+    def compile_block(self, block: Block, out: List[BCInstr], break_stack: List[str], continue_stack: List[str]) -> None:
+        for s in block.stmts:
+            self.compile_stmt(s, out, break_stack, continue_stack)
+
+    def compile_stmt(self, s: Stmt, out: List[BCInstr], break_stack: List[str], continue_stack: List[str]) -> None:
+        if isinstance(s, Block):
+            self.compile_block(s, out, break_stack, continue_stack)
+        elif isinstance(s, VarDecl):
+            if s.value is not None:
+                self.compile_expr(s.value, out)
+            else:
+                out.append(BCInstr("PUSH", None))
+            out.append(BCInstr("DECLARE", s.name, s.is_const))
+        elif isinstance(s, Assign):
+            self.compile_expr(s.value, out)
+            if isinstance(s.target, Var):
+                out.append(BCInstr("ASSIGN", s.target.name, s.op))
+            else:
+                # minimal support for non-variable lvalues
+                self.compile_expr(s.target, out)
+                out.append(BCInstr("ASSIGN_TARGET", s.op))
+        elif isinstance(s, IfStmt):
+            l_else = self.new_label("else")
+            l_end = self.new_label("endif")
+            self.compile_expr(s.cond, out)
+            out.append(BCInstr("JUMP_IF_FALSE", l_else))
+            self.compile_stmt(s.then_branch, out, break_stack, continue_stack)
+            out.append(BCInstr("JUMP", l_end))
+            out.append(BCInstr("LABEL", l_else))
+            if s.else_branch:
+                self.compile_stmt(s.else_branch, out, break_stack, continue_stack)
+            out.append(BCInstr("LABEL", l_end))
+        elif isinstance(s, WhileStmt):
+            l_start = self.new_label("while")
+            l_end = self.new_label("wend")
+            out.append(BCInstr("LABEL", l_start))
+            self.compile_expr(s.cond, out)
+            out.append(BCInstr("JUMP_IF_FALSE", l_end))
+            self.compile_stmt(s.body, out, break_stack + [l_end], continue_stack + [l_start])
+            out.append(BCInstr("JUMP", l_start))
+            out.append(BCInstr("LABEL", l_end))
+        elif isinstance(s, ReturnStmt):
+            if s.value is not None:
+                self.compile_expr(s.value, out)
+            else:
+                out.append(BCInstr("PUSH", None))
+            out.append(BCInstr("RETURN"))
+        elif isinstance(s, BreakStmt):
+            if not break_stack:
+                raise error("break hors boucle", s.span, "E0410")
+            out.append(BCInstr("JUMP", break_stack[-1]))
+        elif isinstance(s, ContinueStmt):
+            if not continue_stack:
+                raise error("continue hors boucle", s.span, "E0411")
+            out.append(BCInstr("JUMP", continue_stack[-1]))
+        elif isinstance(s, ExprStmt):
+            self.compile_expr(s.expr, out)
+            out.append(BCInstr("POP"))
+        else:
+            raise error(f"Instruction non supportée en bytecode: {type(s).__name__}", s.span, "E0412")
+
+    def compile_expr(self, e: Expr, out: List[BCInstr]) -> None:
+        if isinstance(e, Literal):
+            out.append(BCInstr("PUSH", e.value))
+            return
+        if isinstance(e, Var):
+            out.append(BCInstr("LOAD", e.name))
+            return
+        if isinstance(e, ArrayLit):
+            for item in e.items:
+                self.compile_expr(item, out)
+            out.append(BCInstr("BUILD_ARRAY", len(e.items)))
+            return
+        if isinstance(e, Unary):
+            self.compile_expr(e.expr, out)
+            out.append(BCInstr({"-": "NEG", "+": "POS", "!": "NOT", "++": "ADD_ONE", "--": "SUB_ONE"}.get(e.op, e.op)))
+            return
+        if isinstance(e, Binary):
+            if e.op == "??":
+                self.compile_expr(e.left, out)
+                out.append(BCInstr("DUP"))
+                l_end = self.new_label("coal")
+                out.append(BCInstr("JUMP_IF_NOT_NONE", l_end))
+                out.append(BCInstr("POP"))
+                self.compile_expr(e.right, out)
+                out.append(BCInstr("LABEL", l_end))
+                return
+            if e.op == "&&":
+                l_false = self.new_label("and_false")
+                l_end = self.new_label("and_end")
+                self.compile_expr(e.left, out)
+                out.append(BCInstr("DUP"))
+                out.append(BCInstr("JUMP_IF_FALSE", l_false))
+                out.append(BCInstr("POP"))
+                self.compile_expr(e.right, out)
+                out.append(BCInstr("LABEL", l_false))
+                out.append(BCInstr("LABEL", l_end))
+                return
+            if e.op == "||":
+                l_right = self.new_label("or_right")
+                l_end = self.new_label("or_end")
+                self.compile_expr(e.left, out)
+                out.append(BCInstr("DUP"))
+                out.append(BCInstr("JUMP_IF_FALSE", l_right))
+                out.append(BCInstr("POP"))
+                out.append(BCInstr("JUMP", l_end))
+                out.append(BCInstr("LABEL", l_right))
+                out.append(BCInstr("POP"))
+                self.compile_expr(e.right, out)
+                out.append(BCInstr("LABEL", l_end))
+                return
+            self.compile_expr(e.left, out)
+            self.compile_expr(e.right, out)
+            opmap = {
+                "+": "ADD", "-": "SUB", "*": "MUL", "/": "DIV", "%": "MOD", "**": "POW",
+                "==": "EQ", "!=": "NE", "<": "LT", "<=": "LE", ">": "GT", ">=": "GE",
+                "|>": "PIPE",
+            }
+            out.append(BCInstr(opmap.get(e.op, e.op)))
+            return
+        if isinstance(e, Ternary):
+            l_else = self.new_label("tern_else")
+            l_end = self.new_label("tern_end")
+            self.compile_expr(e.cond, out)
+            out.append(BCInstr("JUMP_IF_FALSE", l_else))
+            self.compile_expr(e.then_expr, out)
+            out.append(BCInstr("JUMP", l_end))
+            out.append(BCInstr("LABEL", l_else))
+            self.compile_expr(e.else_expr, out)
+            out.append(BCInstr("LABEL", l_end))
+            return
+        if isinstance(e, Call):
+            self.compile_expr(e.callee, out)
+            for a in e.args:
+                self.compile_expr(a, out)
+            out.append(BCInstr("CALL", len(e.args)))
+            return
+        if isinstance(e, Index):
+            self.compile_expr(e.target, out)
+            self.compile_expr(e.index, out)
+            out.append(BCInstr("INDEX"))
+            return
+        if isinstance(e, Member):
+            self.compile_expr(e.target, out)
+            out.append(BCInstr("MEMBER", e.name))
+            return
+        if isinstance(e, Lambda):
+            fn_name = self.compile_lambda(e.params, e.body)
+            out.append(BCInstr("MAKE_CLOSURE", fn_name))
+            return
+        raise error(f"Expression non supportée en bytecode: {type(e).__name__}", e.span, "E0413")
+
+
+class BytecodeVM:
+    def __init__(self, module: BCModule):
+        self.module = module
+        self.global_env = BCEnv(None)
+
+    def load(self):
+        # Make function closures available first for mutual recursion.
+        for name, fn in self.module.functions.items():
+            self.global_env.set(name, BCClosure(fn, self.global_env, self.module), True)
+        # Run module initializers (top-level consts / structs).
+        self.exec_code(self.module.init_code, self.global_env)
+
+    def call_closure(self, closure: BCClosure, args: List[Any]) -> Any:
+        env = BCEnv(closure.env)
+        for pname, arg in zip(closure.fn.params, args):
+            env.set(pname, arg, False)
+        return self.exec_code(closure.fn.code, env)
+
+    def run(self) -> Any:
+        self.load()
+        if "main" in self.global_env.values:
+            main = self.global_env.get("main")
+            if isinstance(main, BCClosure):
+                return self.call_closure(main, [])
+            if callable(main):
+                return main()
+        return None
+
+    def exec_code(self, code: List[BCInstr], env: BCEnv) -> Any:
+        labels = {ins.arg: idx for idx, ins in enumerate(code) if ins.op == "LABEL"}
+        stack: List[Any] = []
+        ip = 0
+
+        def jump(label: str):
+            nonlocal ip
+            if label not in labels:
+                raise error(f"Label bytecode inconnue: {label}", None, "E0420")
+            ip = labels[label]
+
+        while ip < len(code):
+            ins = code[ip]
+            ip += 1
+
+            if ins.op == "LABEL":
+                continue
+            if ins.op == "PUSH":
+                stack.append(ins.arg)
+            elif ins.op == "LOAD":
+                stack.append(env.get(ins.arg))
+            elif ins.op == "DECLARE":
+                value = stack.pop() if stack else None
+                env.set(ins.arg, value, bool(ins.arg2))
+            elif ins.op == "ASSIGN":
+                value = stack.pop() if stack else None
+                op = ins.arg2 or "="
+                if op == "=":
+                    env.assign(ins.arg, value)
+                else:
+                    cur = env.get(ins.arg)
+                    env.assign(ins.arg, eval_binary_runtime(cur, op[:-1] if op.endswith("=") else op, value))
+            elif ins.op == "ASSIGN_TARGET":
+                raise error("Affectation complexe non supportée en bytecode", None, "E0421")
+            elif ins.op == "POP":
+                if stack:
+                    stack.pop()
+            elif ins.op == "DUP":
+                stack.append(stack[-1])
+            elif ins.op == "NEG":
+                stack.append(-stack.pop())
+            elif ins.op == "POS":
+                stack.append(+stack.pop())
+            elif ins.op == "NOT":
+                stack.append(not truthy(stack.pop()))
+            elif ins.op == "ADD_ONE":
+                stack.append(stack.pop() + 1)
+            elif ins.op == "SUB_ONE":
+                stack.append(stack.pop() - 1)
+            elif ins.op in {"ADD", "SUB", "MUL", "DIV", "MOD", "POW", "EQ", "NE", "LT", "LE", "GT", "GE"}:
+                b = stack.pop()
+                a = stack.pop()
+                opmap = {
+                    "ADD": "+", "SUB": "-", "MUL": "*", "DIV": "/", "MOD": "%", "POW": "**",
+                    "EQ": "==", "NE": "!=", "LT": "<", "LE": "<=", "GT": ">", "GE": ">=",
+                }
+                stack.append(eval_binary_runtime(a, opmap[ins.op], b))
+            elif ins.op == "PIPE":
+                b = stack.pop()
+                a = stack.pop()
+                stack.append(b(a) if callable(b) else b)
+            elif ins.op == "INDEX":
+                idx = stack.pop()
+                tgt = stack.pop()
+                stack.append(tgt[idx])
+            elif ins.op == "MEMBER":
+                tgt = stack.pop()
+                if isinstance(tgt, dict) and ins.arg in tgt:
+                    stack.append(tgt[ins.arg])
+                elif hasattr(tgt, ins.arg):
+                    stack.append(getattr(tgt, ins.arg))
+                elif isinstance(tgt, StructDecl):
+                    stack.append(getattr(tgt, ins.arg, None))
+                else:
+                    raise error("Accès membre invalide en bytecode", None, "E0422")
+            elif ins.op == "BUILD_ARRAY":
+                n = int(ins.arg)
+                items = stack[-n:] if n else []
+                del stack[-n:]
+                stack.append(items)
+            elif ins.op == "JUMP":
+                jump(ins.arg)
+            elif ins.op == "JUMP_IF_FALSE":
+                cond = stack.pop()
+                if not truthy(cond):
+                    jump(ins.arg)
+            elif ins.op == "JUMP_IF_NOT_NONE":
+                if stack and stack[-1] is not None:
+                    stack.pop()
+                    jump(ins.arg)
+            elif ins.op == "MAKE_CLOSURE":
+                fn = self.module.functions.get(ins.arg)
+                if fn is None:
+                    raise error(f"Fonction bytecode inconnue: {ins.arg}", None, "E0423")
+                stack.append(BCClosure(fn, env, self.module))
+            elif ins.op == "CALL":
+                argc = int(ins.arg)
+                args = [stack.pop() for _ in range(argc)][::-1]
+                callee = stack.pop()
+                if isinstance(callee, BCClosure):
+                    stack.append(self.call_closure(callee, args))
+                elif callable(callee):
+                    stack.append(callee(*args))
+                else:
+                    raise error("Appel invalide en bytecode", None, "E0424")
+            elif ins.op == "RETURN":
+                return stack.pop() if stack else None
+            else:
+                raise error(f"Opcode bytecode non supporté: {ins.op}", None, "E0425")
+        return stack[-1] if stack else None
+
 # ---------------------------------------------------------------------------
 # Pretty printer
 # ---------------------------------------------------------------------------
@@ -1778,6 +2570,294 @@ def pp_program(p: Program) -> str:
     return "\n\n".join(pp_decl(d) for d in p.decls)
 
 # ---------------------------------------------------------------------------
+# AST Tree Printer (affichage arbre console)
+# ---------------------------------------------------------------------------
+
+def _tree_lines(node: Any, prefix: str = "", is_last: bool = True) -> List[str]:
+    """Retourne une liste de lignes représentant le nœud AST sous forme d'arbre."""
+    connector = "└── " if is_last else "├── "
+    child_prefix = prefix + ("    " if is_last else "│   ")
+    lines: List[str] = []
+
+    def leaf(label: str) -> List[str]:
+        return [prefix + connector + label]
+
+    def children_of(items: List[Any], names: List[str]) -> List[str]:
+        out: List[str] = []
+        pairs = [(n, v) for n, v in zip(names, items) if v is not None]
+        for idx, (name, val) in enumerate(pairs):
+            last = idx == len(pairs) - 1
+            sub_connector = "└── " if last else "├── "
+            sub_prefix = child_prefix + ("    " if last else "│   ")
+            out.append(child_prefix + sub_connector + name)
+            if isinstance(val, (Node, list)):
+                out += _tree_lines(val, sub_prefix, True)
+            else:
+                out.append(sub_prefix + "└── " + Color.DIM + repr(val) + Color.RESET)
+        return out
+
+    # ---- Program ----
+    if isinstance(node, Program):
+        lines = [prefix + connector + Color.BOLD + Color.CYAN + "Program" + Color.RESET
+                 + Color.DIM + f"  [{len(node.decls)} déclaration(s)]" + Color.RESET]
+        for idx, d in enumerate(node.decls):
+            lines += _tree_lines(d, child_prefix, idx == len(node.decls) - 1)
+        return lines
+
+    # ---- Declarations ----
+    if isinstance(node, FunctionDecl):
+        gen = f"<{', '.join(node.type_params)}>" if node.type_params else ""
+        rt = f" : {pp_type(node.return_type)}" if node.return_type else ""
+        lines = [prefix + connector + Color.BOLD + Color.GREEN
+                 + f"FunctionDecl" + Color.RESET
+                 + Color.YELLOW + f"  {node.name}{gen}(...){rt}" + Color.RESET]
+        # params
+        if node.params:
+            lines.append(child_prefix + "├── " + Color.DIM + "params:" + Color.RESET)
+            pp = child_prefix + "│   "
+            for idx, p in enumerate(node.params):
+                last_p = idx == len(node.params) - 1
+                def_str = f" = {pp_expr(p.default)}" if p.default else ""
+                lines.append(pp + ("└── " if last_p else "├── ")
+                             + Color.MAGENTA + f"Param {p.name}: {pp_type(p.typ)}{def_str}" + Color.RESET)
+        # body
+        lines += _tree_lines(node.body, child_prefix, True)
+        return lines
+
+    if isinstance(node, ConstDecl):
+        t = f": {pp_type(node.typ)}" if node.typ else ""
+        lines = [prefix + connector + Color.BOLD + Color.GREEN
+                 + "ConstDecl" + Color.RESET
+                 + Color.YELLOW + f"  {node.name}{t}" + Color.RESET]
+        lines += _tree_lines(node.value, child_prefix, True)
+        return lines
+
+    if isinstance(node, StructDecl):
+        lines = [prefix + connector + Color.BOLD + Color.GREEN
+                 + "StructDecl" + Color.RESET
+                 + Color.YELLOW + f"  {node.name}" + Color.RESET]
+        for idx, f in enumerate(node.fields):
+            last_f = idx == len(node.fields) - 1
+            lines.append(child_prefix + ("└── " if last_f else "├── ")
+                         + Color.MAGENTA + f"Field {f.name}: {pp_type(f.typ)}" + Color.RESET)
+        return lines
+
+    # ---- Statements ----
+    if isinstance(node, Block):
+        lines = [prefix + connector + Color.BOLD + "Block" + Color.RESET
+                 + Color.DIM + f"  [{len(node.stmts)} stmt(s)]" + Color.RESET]
+        for idx, s in enumerate(node.stmts):
+            lines += _tree_lines(s, child_prefix, idx == len(node.stmts) - 1)
+        return lines
+
+    if isinstance(node, VarDecl):
+        c = "const " if node.is_const else ""
+        t = f": {pp_type(node.typ)}" if node.typ else ""
+        lines = [prefix + connector + Color.CYAN + f"VarDecl  {c}{node.name}{t}" + Color.RESET]
+        if node.value:
+            lines += _tree_lines(node.value, child_prefix, True)
+        return lines
+
+    if isinstance(node, Assign):
+        lines = [prefix + connector + Color.CYAN + f"Assign  [{node.op}]" + Color.RESET]
+        lines += _tree_lines(node.target, child_prefix, False)
+        lines += _tree_lines(node.value, child_prefix, True)
+        return lines
+
+    if isinstance(node, IfStmt):
+        lines = [prefix + connector + Color.CYAN + "IfStmt" + Color.RESET]
+        lines.append(child_prefix + "├── " + Color.DIM + "cond:" + Color.RESET)
+        lines += _tree_lines(node.cond, child_prefix + "│   ", True)
+        if node.else_branch:
+            lines.append(child_prefix + "├── " + Color.DIM + "then:" + Color.RESET)
+            lines += _tree_lines(node.then_branch, child_prefix + "│   ", True)
+            lines.append(child_prefix + "└── " + Color.DIM + "else:" + Color.RESET)
+            lines += _tree_lines(node.else_branch, child_prefix + "    ", True)
+        else:
+            lines.append(child_prefix + "└── " + Color.DIM + "then:" + Color.RESET)
+            lines += _tree_lines(node.then_branch, child_prefix + "    ", True)
+        return lines
+
+    if isinstance(node, WhileStmt):
+        lines = [prefix + connector + Color.CYAN + "WhileStmt" + Color.RESET]
+        lines.append(child_prefix + "├── " + Color.DIM + "cond:" + Color.RESET)
+        lines += _tree_lines(node.cond, child_prefix + "│   ", True)
+        lines.append(child_prefix + "└── " + Color.DIM + "body:" + Color.RESET)
+        lines += _tree_lines(node.body, child_prefix + "    ", True)
+        return lines
+
+    if isinstance(node, ReturnStmt):
+        lines = [prefix + connector + Color.CYAN + "ReturnStmt" + Color.RESET]
+        if node.value:
+            lines += _tree_lines(node.value, child_prefix, True)
+        return lines
+
+    if isinstance(node, BreakStmt):
+        return leaf(Color.CYAN + "BreakStmt" + Color.RESET)
+
+    if isinstance(node, ContinueStmt):
+        return leaf(Color.CYAN + "ContinueStmt" + Color.RESET)
+
+    if isinstance(node, ExprStmt):
+        lines = [prefix + connector + Color.CYAN + "ExprStmt" + Color.RESET]
+        lines += _tree_lines(node.expr, child_prefix, True)
+        return lines
+
+    # ---- Expressions ----
+    if isinstance(node, Literal):
+        return leaf(Color.YELLOW + f"Literal({node.lit_kind})  " + Color.RESET
+                    + Color.DIM + repr(node.value) + Color.RESET)
+
+    if isinstance(node, Var):
+        return leaf(Color.YELLOW + f"Var  {node.name}" + Color.RESET)
+
+    if isinstance(node, Unary):
+        lines = [prefix + connector + Color.YELLOW + f"Unary  [{node.op}]" + Color.RESET]
+        lines += _tree_lines(node.expr, child_prefix, True)
+        return lines
+
+    if isinstance(node, Binary):
+        lines = [prefix + connector + Color.YELLOW + f"Binary  [{node.op}]" + Color.RESET]
+        lines += _tree_lines(node.left, child_prefix, False)
+        lines += _tree_lines(node.right, child_prefix, True)
+        return lines
+
+    if isinstance(node, Ternary):
+        lines = [prefix + connector + Color.YELLOW + "Ternary  [?:]" + Color.RESET]
+        lines += _tree_lines(node.cond, child_prefix, False)
+        lines += _tree_lines(node.then_expr, child_prefix, False)
+        lines += _tree_lines(node.else_expr, child_prefix, True)
+        return lines
+
+    if isinstance(node, Call):
+        lines = [prefix + connector + Color.YELLOW + "Call" + Color.RESET]
+        lines += _tree_lines(node.callee, child_prefix, len(node.args) == 0)
+        for idx, arg in enumerate(node.args):
+            lines += _tree_lines(arg, child_prefix, idx == len(node.args) - 1)
+        return lines
+
+    if isinstance(node, Index):
+        lines = [prefix + connector + Color.YELLOW + "Index" + Color.RESET]
+        lines += _tree_lines(node.target, child_prefix, False)
+        lines += _tree_lines(node.index, child_prefix, True)
+        return lines
+
+    if isinstance(node, Member):
+        lines = [prefix + connector + Color.YELLOW + f"Member  .{node.name}" + Color.RESET]
+        lines += _tree_lines(node.target, child_prefix, True)
+        return lines
+
+    if isinstance(node, Lambda):
+        ps = ", ".join(f"{n}: {pp_type(t)}" if t else n for n, t in node.params)
+        lines = [prefix + connector + Color.YELLOW + f"Lambda  ({ps}) =>" + Color.RESET]
+        lines += _tree_lines(node.body, child_prefix, True)
+        return lines
+
+    if isinstance(node, ArrayLit):
+        lines = [prefix + connector + Color.YELLOW + f"ArrayLit  [{len(node.items)} élément(s)]" + Color.RESET]
+        for idx, item in enumerate(node.items):
+            lines += _tree_lines(item, child_prefix, idx == len(node.items) - 1)
+        return lines
+
+    return leaf(Color.DIM + type(node).__name__ + Color.RESET)
+
+
+def print_ast_tree(prog: Program):
+    """Affiche l'AST complet sous forme d'arbre dans la console."""
+    print(Color.CYAN + Color.BOLD + "=== ARBRE AST ===" + Color.RESET)
+    lines = _tree_lines(prog, "", True)
+    for line in lines:
+        print(line)
+    print()
+
+
+def ast_depth(node: Any) -> int:
+    """Calcule la profondeur maximale de l'AST."""
+    if isinstance(node, Program):
+        return 1 + max((ast_depth(d) for d in node.decls), default=0)
+    if isinstance(node, FunctionDecl):
+        return 1 + ast_depth(node.body)
+    if isinstance(node, ConstDecl):
+        return 1 + ast_depth(node.value)
+    if isinstance(node, StructDecl):
+        return 1
+    if isinstance(node, Block):
+        return 1 + max((ast_depth(s) for s in node.stmts), default=0)
+    if isinstance(node, (VarDecl, ExprStmt)):
+        child = node.value if isinstance(node, VarDecl) else node.expr
+        return 1 + (ast_depth(child) if child else 0)
+    if isinstance(node, Assign):
+        return 1 + max(ast_depth(node.target), ast_depth(node.value))
+    if isinstance(node, IfStmt):
+        eb = ast_depth(node.else_branch) if node.else_branch else 0
+        return 1 + max(ast_depth(node.cond), ast_depth(node.then_branch), eb)
+    if isinstance(node, WhileStmt):
+        return 1 + max(ast_depth(node.cond), ast_depth(node.body))
+    if isinstance(node, ReturnStmt):
+        return 1 + (ast_depth(node.value) if node.value else 0)
+    if isinstance(node, Binary):
+        return 1 + max(ast_depth(node.left), ast_depth(node.right))
+    if isinstance(node, Unary):
+        return 1 + ast_depth(node.expr)
+    if isinstance(node, Ternary):
+        return 1 + max(ast_depth(node.cond), ast_depth(node.then_expr), ast_depth(node.else_expr))
+    if isinstance(node, Call):
+        return 1 + max((ast_depth(a) for a in [node.callee] + node.args), default=1)
+    if isinstance(node, (Index, Member)):
+        return 1 + ast_depth(node.target)
+    if isinstance(node, Lambda):
+        return 1 + ast_depth(node.body)
+    if isinstance(node, ArrayLit):
+        return 1 + max((ast_depth(i) for i in node.items), default=0)
+    return 1
+
+
+def collect_symbols(prog: Program) -> Dict[str, List[str]]:
+    """Collecte les symboles déclarés dans le programme."""
+    symbols: Dict[str, List[str]] = {"fonctions": [], "constantes": [], "structures": []}
+    for d in prog.decls:
+        if isinstance(d, FunctionDecl):
+            gen = f"<{', '.join(d.type_params)}>" if d.type_params else ""
+            ps = ", ".join(f"{p.name}: {pp_type(p.typ)}" for p in d.params)
+            rt = f" : {pp_type(d.return_type)}" if d.return_type else ""
+            symbols["fonctions"].append(f"{d.name}{gen}({ps}){rt}")
+        elif isinstance(d, ConstDecl):
+            t = f": {pp_type(d.typ)}" if d.typ else ""
+            symbols["constantes"].append(f"{d.name}{t} = {pp_expr(d.value)}")
+        elif isinstance(d, StructDecl):
+            fields = ", ".join(f"{f.name}: {pp_type(f.typ)}" for f in d.fields)
+            symbols["structures"].append(f"{d.name} {{ {fields} }}")
+    return symbols
+
+
+def print_symbol_table(prog: Program):
+    """Affiche la table des symboles du programme."""
+    symbols = collect_symbols(prog)
+    print(Color.MAGENTA + Color.BOLD + "=== TABLE DES SYMBOLES ===" + Color.RESET)
+    for category, items in symbols.items():
+        if items:
+            print(Color.BOLD + f"  {category.upper()}:" + Color.RESET)
+            for item in items:
+                print(f"    ├── {item}")
+    print()
+
+
+def print_ast_info(prog: Program):
+    """Affiche des informations supplémentaires sur l'AST."""
+    depth = ast_depth(prog)
+    st = program_stats(prog)
+    print(Color.MAGENTA + Color.BOLD + "=== INFORMATIONS AST ===" + Color.RESET)
+    print(f"  Profondeur max de l'arbre : {Color.YELLOW}{depth}{Color.RESET}")
+    print(f"  Nœuds total (approx.)     : {Color.YELLOW}{st['statements'] + st['expressions'] + st['decls']}{Color.RESET}")
+    print(f"  Fonctions déclarées       : {Color.YELLOW}{st['functions']}{Color.RESET}")
+    print(f"  Constantes déclarées      : {Color.YELLOW}{st['consts']}{Color.RESET}")
+    print(f"  Structures déclarées      : {Color.YELLOW}{st['structs']}{Color.RESET}")
+    print(f"  Instructions totales      : {Color.YELLOW}{st['statements']}{Color.RESET}")
+    print(f"  Expressions totales       : {Color.YELLOW}{st['expressions']}{Color.RESET}")
+    print()
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1843,7 +2923,10 @@ def program_stats(prog: Program) -> Dict[str, int]:
 
 
 def compile_source(src: str, file: str = "<stdin>", run: bool = False, dump_ast: bool = False, optimize: bool = True,
-                   dump_tokens: bool = False, show_stats: bool = False):
+                   dump_tokens: bool = False, show_stats: bool = False,
+                   emit_tac: bool = False, emit_ssa: bool = False, emit_llvm: bool = False, emit_dataflow: bool = False,
+                   emit_bytecode: bool = False, run_bytecode: bool = False,
+                   tree: bool = False, symbols: bool = False, ast_info: bool = False):
     lex = Lexer(src, file)
     tokens = lex.tokenize()
     if dump_tokens:
@@ -1865,9 +2948,18 @@ def compile_source(src: str, file: str = "<stdin>", run: bool = False, dump_ast:
     infer.analyze(prog)
 
     if dump_ast:
-        print(Color.CYAN + "=== AST ===" + Color.RESET)
+        print(Color.CYAN + "=== AST (source reformaté) ===" + Color.RESET)
         print(pp_program(prog))
         print()
+
+    if tree:
+        print_ast_tree(prog)
+
+    if symbols:
+        print_symbol_table(prog)
+
+    if ast_info:
+        print_ast_info(prog)
 
     if show_stats:
         st = program_stats(prog)
@@ -1876,7 +2968,48 @@ def compile_source(src: str, file: str = "<stdin>", run: bool = False, dump_ast:
             print(f"{k:>12}: {v}")
         print()
 
-    if run:
+    tac_gen = TACGenerator()
+    tac_map = tac_gen.gen_program(prog)
+    if emit_tac or emit_ssa or emit_llvm or emit_dataflow:
+        for fname, instrs in tac_map.items():
+            print(Color.CYAN + f"=== TAC : {fname} ===" + Color.RESET)
+            for ins in instrs:
+                print(ins)
+            print()
+            if emit_ssa:
+                ssa_instrs = SSABuilder().build(instrs)
+                print(Color.CYAN + f"=== SSA : {fname} ===" + Color.RESET)
+                for ins in ssa_instrs:
+                    print(ins)
+                print()
+            if emit_dataflow:
+                lv = LiveVariables().analyze(instrs)
+                rd = ReachingDefinitions().analyze(instrs)
+                print(Color.CYAN + f"=== DATAFLOW : {fname} ===" + Color.RESET)
+                print("Live Variables:", lv)
+                print("Reaching Definitions:", rd)
+                print()
+            if emit_llvm:
+                llvm = LLVMGenerator().generate_from_tac(fname, instrs)
+                print(Color.CYAN + f"=== LLVM IR : {fname} ===" + Color.RESET)
+                print(llvm)
+                print()
+
+    bc_module = None
+    if emit_bytecode or run_bytecode:
+        bc_module = BytecodeCompiler().compile_program(prog)
+        if emit_bytecode:
+            print(Color.CYAN + "=== BYTECODE ===" + Color.RESET)
+            print(bc_module.format())
+
+    if run_bytecode:
+        if bc_module is None:
+            bc_module = BytecodeCompiler().compile_program(prog)
+        vm = BytecodeVM(bc_module)
+        result = vm.run()
+        if result is not None:
+            print(Color.GREEN + f"Résultat (bytecode): {result}" + Color.RESET)
+    elif run:
         interp = Interpreter(prog)
         result = interp.run()
         if result is not None:
@@ -1889,9 +3022,18 @@ def main(argv: List[str]):
     import argparse
     ap = argparse.ArgumentParser(description="MiniLang++ TP compiler/interpreter")
     ap.add_argument("file", nargs="?", help="source file (.ml)")
-    ap.add_argument("--dump-ast", action="store_true", help="Afficher l'AST formaté")
+    ap.add_argument("--dump-ast", action="store_true", help="Afficher l'AST formaté (source)")
+    ap.add_argument("--tree", action="store_true", help="Afficher l'AST sous forme d'arbre dans la console")
+    ap.add_argument("--symbols", action="store_true", help="Afficher la table des symboles")
+    ap.add_argument("--ast-info", action="store_true", help="Afficher les informations de l'AST (profondeur, nœuds...)")
     ap.add_argument("--tokens", action="store_true", help="Afficher la liste des tokens")
     ap.add_argument("--stats", action="store_true", help="Afficher les statistiques du programme")
+    ap.add_argument("--tac", action="store_true", help="Afficher le code TAC")
+    ap.add_argument("--ssa", action="store_true", help="Afficher le TAC en SSA")
+    ap.add_argument("--dataflow", action="store_true", help="Afficher les analyses de flux")
+    ap.add_argument("--llvm", action="store_true", help="Afficher le pseudo-LLVM IR")
+    ap.add_argument("--bytecode", action="store_true", help="Afficher le bytecode")
+    ap.add_argument("--run-bc", action="store_true", help="Exécuter le programme compilé en bytecode")
     ap.add_argument("--no-opt", action="store_true", help="Désactiver les optimisations")
     ap.add_argument("--run", action="store_true", help="Exécuter main() si elle existe")
     ap.add_argument("--repl", action="store_true", help="Ouvrir un REPL interactif")
@@ -1912,7 +3054,10 @@ def main(argv: List[str]):
                 src = "\n".join(buf)
                 try:
                     compile_source(src, "<repl>", run=True, dump_ast=args.dump_ast, optimize=not args.no_opt,
-                                  dump_tokens=args.tokens, show_stats=args.stats)
+                                  dump_tokens=args.tokens, show_stats=args.stats,
+                                  emit_tac=args.tac, emit_ssa=args.ssa, emit_llvm=args.llvm, emit_dataflow=args.dataflow,
+                                  emit_bytecode=args.bytecode, run_bytecode=args.run_bc,
+                                  tree=args.tree, symbols=args.symbols, ast_info=args.ast_info)
                 except SystemExit:
                     pass
                 except MiniLangError as e:
@@ -1921,13 +3066,16 @@ def main(argv: List[str]):
         return 0
 
     if not args.file:
-        print("Usage: python minilangpp.py <fichier.ml> [--dump-ast] [--run]")
+        print("Usage: python minilangpp.py <fichier.ml> [--tree] [--symbols] [--ast-info] [--dump-ast] [--run]")
         return 1
 
     with open(args.file, "r", encoding="utf-8") as f:
         src = f.read()
     compile_source(src, args.file, run=args.run, dump_ast=args.dump_ast, optimize=not args.no_opt,
-                   dump_tokens=args.tokens, show_stats=args.stats)
+                   dump_tokens=args.tokens, show_stats=args.stats,
+                   emit_tac=args.tac, emit_ssa=args.ssa, emit_llvm=args.llvm, emit_dataflow=args.dataflow,
+                   emit_bytecode=args.bytecode, run_bytecode=args.run_bc,
+                   tree=args.tree, symbols=args.symbols, ast_info=args.ast_info)
     return 0
 
 if __name__ == "__main__":
